@@ -1,0 +1,66 @@
+(ns cli.core
+  (:require [bom.core :as bom]))
+
+(defn- usage []
+  (println "usage:")
+  (println "  bom validate <bom.edn>")
+  (println "  bom quote <bom.edn> <batch-size>")
+  (println "  bom curve <bom.edn> [batch,batch,...]")
+  (println "  bom diff <baseline.edn> <current.edn> <batch-size>"))
+
+(defn- print-rollup [r]
+  (println (str "batch " (:batch r)
+                "  unit-cost " (bom/fmt-money (:unit-cost r))
+                "  total " (bom/fmt-money (:total-cost r))))
+  (println (str "  material " (bom/fmt-money (:material-cost r))
+                "  tariff " (bom/fmt-money (:tariff-cost r))
+                "  labor " (bom/fmt-money (:labor-cost r))))
+  (println (str "  lead-days " (:lead-days r)
+                "  critical-path " (pr-str (:critical-path r))))
+  (println (str "  single-source " (pr-str (:single-source r))))
+  (doseq [row (:rows r)]
+    (println (str "  " (:id row) " " (:kind row)
+                  " qty " (bom/fmt-money (:qty row))
+                  (when (:vendor row) (str " vendor " (:vendor row)))
+                  (when (:unit-price row)
+                    (str " unit-price " (bom/fmt-money (:unit-price row))))
+                  " cost " (bom/fmt-money (:total-cost row))))))
+
+(defn -main [& args]
+  (let [[cmd a b c] args]
+    (case cmd
+      "validate"
+      (let [model (bom/load-bom a)
+            {:keys [valid? errors]} (bom/validate model)]
+        (println (:id model) "v" (:version model)
+                 (if valid? "valid" (str "INVALID: " (pr-str errors)))))
+
+      "quote"
+      (print-rollup (bom/rollup (bom/load-bom a) (long (cpp/std.stod b))))
+
+      "curve"
+      (let [batches (if b
+                      (mapv #(long (cpp/std.stod %))
+                            (re-seq #"[0-9]+" b))
+                      [1 10 25 50 100 250 500 1000 2500 5000])]
+        (doseq [row (bom/curve (bom/load-bom a) batches)]
+          (println (str "batch " (:batch row)
+                        "  unit-cost " (bom/fmt-money (:unit-cost row))
+                        "  total " (bom/fmt-money (:total-cost row))
+                        "  lead-days " (:lead-days row)))))
+
+      "diff"
+      (let [d (bom/diff-rollups (bom/load-bom a) (bom/load-bom b)
+                                (long (cpp/std.stod c)))]
+        (println (str "batch " (:batch d)
+                      "  baseline unit-cost " (bom/fmt-money (:baseline-unit-cost d))
+                      "  current unit-cost " (bom/fmt-money (:current-unit-cost d))
+                      "  delta " (bom/fmt-money (:unit-cost-delta d))
+                      "  lead-days-delta " (:lead-days-delta d)))
+        (doseq [row (:rows d)]
+          (println (str "  " (:id row)
+                        " baseline " (bom/fmt-money (:baseline-cost row))
+                        " current " (bom/fmt-money (:current-cost row))
+                        " delta " (bom/fmt-money (:delta row))))))
+
+      (usage))))

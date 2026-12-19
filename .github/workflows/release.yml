@@ -1,0 +1,115 @@
+name: release
+
+# Thin caller: the cljn-cosmo kit builds both APEs from app.edn
+# (reusable workflow reads :kit/version); smokes and release stay here.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@main
+    with:
+      artifact-name: bom-ape
+      test-command: |
+        "$JANK_BIN" --module-path src:test run-main bom.core-test
+
+  smoke-linux:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: bom-ape, path: target }
+      - name: Install GUI smoke deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libx11-6 libxi6 libxcursor1 libgl1
+      - name: Smoke test
+        run: |
+          chmod +x target/bom.com target/bom-studio.com
+          ./target/bom.com validate examples/sensor-node.edn | tee /tmp/v.out
+          grep -q valid /tmp/v.out
+          ./target/bom.com quote examples/sensor-node.edn 250 | tee /tmp/q.out
+          grep -q "unit-cost" /tmp/q.out
+          grep -q "critical-path" /tmp/q.out
+          grep -q "single-source" /tmp/q.out
+          ./target/bom.com curve examples/sensor-node.edn | tee /tmp/c.out
+          grep -q "batch 5000" /tmp/c.out
+          ./target/bom.com diff examples/sensor-node-baseline.edn examples/sensor-node.edn 500 | tee /tmp/d.out
+          grep -q "delta" /tmp/d.out
+          JANK_GUI_FRAMES=60 timeout 120 xvfb-run -a \
+            -s "-screen 0 1280x800x24" ./target/bom-studio.com \
+            | tee /tmp/gui.out
+          grep -qE "gui: [0-9]+ frames" /tmp/gui.out
+          head -c 6 target/bom.com | grep -q MZqFpD
+          head -c 6 target/bom-studio.com | grep -q MZqFpD
+
+      - name: Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="main-${GITHUB_SHA::7}"
+          cd target
+          sha256sum bom.com bom-studio.com > SHA256SUMS
+          notes="APE binaries from ${GITHUB_SHA} (green main), built by cljn-cosmo kit from app.edn."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" bom.com bom-studio.com SHA256SUMS --clobber
+          else
+            gh release create "$tag" bom.com bom-studio.com SHA256SUMS --title "$tag" --notes "$notes" --target "$GITHUB_SHA"
+          fi
+
+  smoke-macos:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: bom-ape, path: target }
+      - name: macOS smoke (CLI + studio GUI)
+        run: |
+          chmod +x target/bom.com target/bom-studio.com
+          sh -c './target/bom.com validate examples/sensor-node.edn' | tee /tmp/v.out
+          grep -q valid /tmp/v.out
+          sh -c './target/bom.com quote examples/sensor-node.edn 250' | grep -q unit-cost
+          JANK_GUI_FRAMES=60 perl -e 'alarm 120; exec @ARGV' sh -c ./target/bom-studio.com | tee /tmp/gui.out
+          grep -qE "gui: [0-9]+ frames" /tmp/gui.out
+
+  smoke-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: bom-ape, path: target }
+      - name: Mesa llvmpipe (runner GPU lacks WGL_ARB_pixel_format)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z -OutFile mesa.7z
+          7z x mesa.7z -omesa | Out-Null
+          Copy-Item mesa\x64\*.dll target\
+      - name: Windows smoke (CLI + studio GUI)
+        shell: pwsh
+        run: |
+          $out = & .\target\bom.com validate examples\sensor-node.edn
+          $out
+          if ($out -notmatch "valid") { throw "validate failed" }
+          $q = & .\target\bom.com quote examples\sensor-node.edn 250
+          $q
+          if (($q -join "`n") -notmatch "unit-cost") { throw "quote failed" }
+          $env:JANK_GUI_FRAMES = "60"
+          $env:GALLIUM_DRIVER = "llvmpipe"
+          $p = Start-Process -FilePath .\target\bom-studio.com -PassThru -NoNewWindow -RedirectStandardOutput gui.out
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "timed out" }
+          Get-Content gui.out
+          if ($p.ExitCode -ne 0) { throw "exit $($p.ExitCode)" }
+          if ((Get-Content gui.out -Raw) -notmatch "gui: [0-9]+ frames") { throw "no frame report" }

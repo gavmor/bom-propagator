@@ -1,0 +1,186 @@
+(ns studio.core
+  "BOM Studio: node-canvas DAG, batch/yield/tariff sliders, vendor
+   alternate switches, cost-vs-volume plot, rollup table with deltas
+   against a baseline revision. Workspace directory (env
+   BOM_WORKSPACE, default examples/) is scanned for known sidecar
+   .edn files -- no file picker in the kit."
+  (:require [bom.core :as bom])
+  (:include "plot_bridge.hpp")
+  (:include "cstdlib")
+  (:refer-global :rename {std.getenv getenv
+                          ui.set_light_style set-light-style!
+                          ui.begin_window begin-window
+                          ui.end_window end-window
+                          ui.text text
+                          ui.slider_double slider
+                          ui.combo_search combo-search
+                          ui.toggle toggle
+                          ui.button button
+                          ui.separator separator
+                          ui.same_line same-line
+                          ui.begin_table begin-table
+                          ui.table_next_row table-next-row
+                          ui.table_next_column table-next-column
+                          ui.end_table end-table
+                          ui.nodes_begin nodes-begin
+                          ui.nodes_end nodes-end
+                          ui.node_begin node-begin
+                          ui.node_end node-end
+                          ui.node_input node-input
+                          ui.node_output node-output
+                          ui.node_link node-link
+                          ui.series_clear series-clear!
+                          ui.series_push series-push!
+                          ui.begin_plot begin-plot
+                          ui.plot_line plot-line
+                          ui.end_plot end-plot}))
+
+(defonce state
+  (atom {:model nil :baseline nil :frames 0
+         :batch 250.0 :yield-mult 1.0 :tariff-mult 1.0
+         :vendor-choices {} :file "sensor-node.edn"}))
+
+(def sidecars ["sensor-node.edn" "sensor-node-baseline.edn"])
+
+(defn- workspace []
+  (if (getenv "BOM_WORKSPACE")
+    (cpp/std.string (getenv "BOM_WORKSPACE"))
+    "examples"))
+
+(defn- try-load [path]
+  (try (bom/load-bom path)
+       (catch cpp/std.exception _ nil)
+       (catch cpp/jank.runtime.object_ref _ nil)))
+
+(defn- ensure-loaded! []
+  (when-not (:model @state)
+    (let [dir (workspace)
+          found (filter #(try-load (str dir "/" %)) sidecars)]
+      (swap! state assoc
+             :files (vec found)
+             :model (try-load (str dir "/" (:file @state)))
+             :baseline (try-load (str dir "/sensor-node-baseline.edn"))))))
+
+(defn- depth-map [model]
+  (let [by-id (bom/parts-by-id model)]
+    (letfn [(depth [id]
+              (let [p (get by-id id)]
+                (if (= :component (:kind p))
+                  0
+                  (inc (apply max (map #(depth (:id %)) (:children p)))))))]
+      (into {} (map (fn [p] [(:id p) (depth (:id p))]) (:parts model))))))
+
+(defn draw-frame! []
+  (ensure-loaded!)
+  (when (and (= 0 (:frames @state)) (not (getenv "BOM_STUDIO_DARK")))
+    (set-light-style!))
+  (swap! state update :frames inc)
+  (let [{:keys [model baseline batch yield-mult tariff-mult
+                vendor-choices files file]} @state]
+    (when (begin-window "BOM Studio")
+      (if-not model
+        (text (str "no BOM found in workspace " (workspace)))
+        (let [opts {:tariff-multiplier tariff-mult
+                    :yield-multiplier yield-mult
+                    :vendor-choices vendor-choices}
+              r (bom/rollup model (long batch) opts)
+              rows-by-id (into {} (map (fn [row] [(:id row) row]) (:rows r)))
+              d (when baseline
+                  (bom/diff-rollups baseline model (long batch) opts))
+              d-by-id (when d
+                        (into {} (map (fn [row] [(:id row) row]) (:rows d))))]
+          (text (str (:id model) " v" (:version model)
+                     "  unit-cost " (bom/fmt-money (:unit-cost r))
+                     "  total " (bom/fmt-money (:total-cost r))
+                     "  lead-days " (:lead-days r)
+                     (when d (str "  delta vs baseline "
+                                  (bom/fmt-money (:unit-cost-delta d))
+                                  "/unit"))))
+          (text (str "critical-path " (pr-str (:critical-path r))
+                     "  single-source " (pr-str (:single-source r))))
+          (separator)
+          (let [chosen (combo-search "bom file" file
+                                     (apply str (interpose "," files)))]
+            (when (and (seq chosen) (not= chosen file))
+              (swap! state assoc :file chosen
+                     :model (try-load (str (workspace) "/" chosen)))))
+          (swap! state assoc
+                 :batch (slider "batch size" batch 1.0 5000.0)
+                 :yield-mult (slider "yield multiplier" yield-mult 0.90 1.05)
+                 :tariff-mult (slider "tariff multiplier" tariff-mult 0.0 3.0))
+          ;; vendor alternate switches
+          (doseq [p (:parts model)
+                  :when (seq (:alternates p))]
+            (let [alt (first (:alternates p))
+                  on (= (:vendor alt) (get vendor-choices (:id p)))]
+              (when (not= on (toggle (str (:id p) " via " (:vendor alt)
+                                          " (lead " (:lead-days alt) "d)")
+                                     on))
+                (swap! state update :vendor-choices
+                       (fn [c] (if on (dissoc c (:id p))
+                                   (assoc c (:id p) (:vendor alt))))))))
+          (separator)
+          ;; DAG node canvas, columns by depth
+          (text "assembly DAG")
+          (let [depths (depth-map model)
+                max-depth (apply max (vals depths))
+                counters (atom {})]
+            (nodes-begin)
+            (doseq [[i p] (map-indexed vector (:parts model))]
+              (let [col (- max-depth (get depths (:id p)))
+                    row (get (swap! counters update col (fnil inc -1)) col)
+                    row-cost (get rows-by-id (:id p))]
+                (node-begin i (str (:id p) "  "
+                                   (bom/fmt-money (:total-cost row-cost)))
+                            (* col 240.0) (* row 110.0))
+                (node-input (+ 100 (* i 2)) "in")
+                (node-output (+ 101 (* i 2))
+                             (if (= :component (:kind p))
+                               (str (:vendor row-cost) " @"
+                                    (bom/fmt-money (:unit-price row-cost)))
+                               (str (:station p))))
+                (node-end)))
+            (let [index-of (into {} (map-indexed
+                                     (fn [i p] [(:id p) i]) (:parts model)))
+                  links (atom 0)]
+              (doseq [p (:parts model)
+                      c (:children p)]
+                (node-link (swap! links inc)
+                           (+ 101 (* 2 (get index-of (:id c))))
+                           (+ 100 (* 2 (get index-of (:id p)))))))
+            (nodes-end))
+          (separator)
+          ;; cost vs volume
+          (series-clear!)
+          (doseq [row (bom/curve model [1 10 25 50 100 250 500 1000 2500 5000]
+                                 opts)]
+            (series-push! (double (:batch row)) (:unit-cost row)))
+          (when (begin-plot "unit cost vs batch size")
+            (plot-line "unit cost")
+            (end-plot))
+          (separator)
+          ;; rollup table with baseline deltas
+          (when (begin-table "rollup" 6)
+            (table-next-row)
+            (doseq [h ["part" "qty" "vendor/station" "unit price"
+                       "cost" "delta vs baseline"]]
+              (table-next-column) (text h))
+            (doseq [row (:rows r)]
+              (table-next-row)
+              (table-next-column) (text (str (:id row)))
+              (table-next-column) (text (bom/fmt-money (:qty row)))
+              (table-next-column) (text (str (or (:vendor row)
+                                                 (:station row))))
+              (table-next-column) (text (if (:unit-price row)
+                                          (bom/fmt-money (:unit-price row))
+                                          "-"))
+              (table-next-column) (text (bom/fmt-money (:total-cost row)))
+              (table-next-column)
+              (text (if d-by-id
+                      (bom/fmt-money (:delta (get d-by-id (:id row))))
+                      "-")))
+            (end-table)))))
+    (end-window)))
+
+(defn -main [& args]
+  (println "studio.core loaded; GUI entry is kit gui_main"))

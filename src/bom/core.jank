@@ -1,0 +1,244 @@
+(ns bom.core
+  "Parametric BOM cost / lead-time propagation. Pure data in, pure data
+   out: every figure is derived from explicit vendor price tiers,
+   station yields, labor rates and tariff rates in the EDN model.
+   Nothing is a blended input.")
+
+(defn read-edn [s]
+  (binding [*read-eval* false]
+    (read-string s)))
+
+(defn load-bom [path]
+  (read-edn (slurp path)))
+
+(defn parts-by-id [bom]
+  (into {} (map (fn [p] [(:id p) p]) (:parts bom))))
+
+(defn stations-by-id [bom]
+  (into {} (map (fn [s] [(:id s) s]) (:stations bom))))
+
+;; ---------- validation (accumulates all errors) ----------
+
+(defn- tiers-valid? [tiers]
+  (and (vector? tiers) (seq tiers)
+       (every? (fn [t] (and (number? (:min-qty t)) (pos? (:min-qty t))
+                            (number? (:unit-price t)) (not (neg? (:unit-price t)))))
+               tiers)
+       (apply < (map :min-qty tiers))))
+
+(defn- cycle? [bom]
+  (let [by-id (parts-by-id bom)]
+    (letfn [(visit [id seen]
+              (cond (contains? seen id) true
+                    (= :component (:kind (get by-id id))) false
+                    :else (boolean (some #(visit (:id %) (conj seen id))
+                                         (:children (get by-id id))))))]
+      (boolean (some #(visit (:id %) #{}) (:parts bom))))))
+
+(defn validate [bom]
+  (let [parts (:parts bom)
+        ids (map :id parts)
+        by-id (parts-by-id bom)
+        stations (stations-by-id bom)
+        errors
+        (vec
+         (concat
+          (when-not (keyword? (:id bom)) ["missing :id keyword"])
+          (when-not (contains? by-id (:root bom)) ["root part not found"])
+          (when-not (= (count ids) (count (distinct ids))) ["duplicate part ids"])
+          (when (cycle? bom) ["assembly graph has a cycle"])
+          (mapcat
+           (fn [p]
+             (concat
+              (when-not (contains? #{:component :assembly} (:kind p))
+                [(str (:id p) " kind must be :component or :assembly")])
+              (when-not (and (number? (:lead-days p)) (not (neg? (:lead-days p))))
+                [(str (:id p) " needs non-negative :lead-days")])
+              (if (= :component (:kind p))
+                (concat
+                 (when-not (keyword? (:vendor p))
+                   [(str (:id p) " needs :vendor")])
+                 (when-not (tiers-valid? (:tiers p))
+                   [(str (:id p) " tiers must be ascending MOQ price breaks")])
+                 (mapcat (fn [a]
+                           (concat
+                            (when-not (keyword? (:vendor a))
+                              [(str (:id p) " alternate needs :vendor")])
+                            (when-not (tiers-valid? (:tiers a))
+                              [(str (:id p) " alternate " (:vendor a)
+                                    " tiers invalid")])))
+                         (:alternates p)))
+                (concat
+                 (when-not (seq (:children p))
+                   [(str (:id p) " assembly needs children")])
+                 (when-not (contains? stations (:station p))
+                   [(str (:id p) " unknown station " (:station p))])
+                 (mapcat (fn [c]
+                           (concat
+                            (when-not (contains? by-id (:id c))
+                              [(str (:id p) " unknown child " (:id c))])
+                            (when-not (and (number? (:qty c)) (pos? (:qty c)))
+                              [(str (:id p) " child " (:id c)
+                                    " qty must be positive")])))
+                         (:children p))))))
+           parts)
+          (mapcat (fn [s]
+                    (concat
+                     (when-not (and (number? (:yield s))
+                                    (pos? (:yield s)) (<= (:yield s) 1))
+                       [(str "station " (:id s) " yield must be in (0,1]")])
+                     (when-not (and (number? (:labor-rate-per-hour s))
+                                    (not (neg? (:labor-rate-per-hour s))))
+                       [(str "station " (:id s) " needs labor rate")])))
+                  (:stations bom))))]
+    {:valid? (empty? errors) :errors errors}))
+
+;; ---------- propagation ----------
+
+(defn- vendor-offer
+  "The offer in force for a component: chosen alternate, else primary."
+  [part choices]
+  (let [chosen (get choices (:id part))]
+    (if (and chosen (not= chosen (:vendor part)))
+      (or (first (filter #(= chosen (:vendor %)) (:alternates part)))
+          part)
+      part)))
+
+(defn unit-price
+  "Price tier in force at order quantity qty (MOQ break)."
+  [tiers qty]
+  (:unit-price (last (filter #(<= (:min-qty %) qty) tiers))))
+
+(defn- effective-yield [station yield-multiplier]
+  (min 1.0 (* (:yield station) yield-multiplier)))
+
+(defn- demand-map
+  "Units that must be started/ordered per part to ship batch good roots.
+   Scrap propagates: an assembly at yield y starts demand/y units and
+   consumes children per started unit."
+  [bom batch yield-multiplier]
+  (let [by-id (parts-by-id bom)
+        stations (stations-by-id bom)]
+    (letfn [(walk [id qty acc]
+              (let [p (get by-id id)
+                    acc (update acc id (fnil + 0.0) qty)]
+                (if (= :assembly (:kind p))
+                  (let [started (/ qty (effective-yield
+                                        (get stations (:station p))
+                                        yield-multiplier))]
+                    (reduce (fn [a c] (walk (:id c) (* started (:qty c)) a))
+                            acc (:children p)))
+                  acc)))]
+      (walk (:root bom) (double batch) {}))))
+
+(defn- lead-time
+  "Critical-path lead days to root, and the path that sets it.
+   Children proceed in parallel; assembly adds its own lead."
+  [bom choices]
+  (let [by-id (parts-by-id bom)]
+    (letfn [(walk [id]
+              (let [p (get by-id id)]
+                (if (= :component (:kind p))
+                  (let [offer (vendor-offer p choices)]
+                    {:days (double (or (:lead-days offer) (:lead-days p)))
+                     :path [id]})
+                  (let [kids (map #(walk (:id %)) (:children p))
+                        worst (apply max-key :days kids)]
+                    {:days (+ (double (:lead-days p)) (:days worst))
+                     :path (conj (:path worst) id)}))))]
+      (walk (:root bom)))))
+
+(defn rollup
+  "opts: {:tariff-multiplier 1.0 :yield-multiplier 1.0
+          :vendor-choices {part-id vendor-kw}}"
+  ([bom batch] (rollup bom batch {}))
+  ([bom batch opts]
+   (let [tariff-mult (double (get opts :tariff-multiplier 1.0))
+         yield-mult (double (get opts :yield-multiplier 1.0))
+         choices (get opts :vendor-choices {})
+         by-id (parts-by-id bom)
+         stations (stations-by-id bom)
+         demand (demand-map bom batch yield-mult)
+         rows
+         (vec
+          (for [[id qty] (sort-by (comp name key) demand)]
+            (let [p (get by-id id)]
+              (if (= :component (:kind p))
+                (let [offer (vendor-offer p choices)
+                      price (unit-price (:tiers offer) qty)
+                      tariff-rate (double (or (:tariff-rate offer)
+                                              (:tariff-rate p) 0.0))
+                      material (* qty price)
+                      tariff (* material tariff-rate tariff-mult)]
+                  {:id id :kind :component :name (:name p)
+                   :vendor (or (:vendor offer) (:vendor p))
+                   :qty qty :unit-price price
+                   :material-cost material :tariff-cost tariff
+                   :labor-cost 0.0 :total-cost (+ material tariff)
+                   :lead-days (double (or (:lead-days offer) (:lead-days p)))
+                   :single-source? (empty? (:alternates p))})
+                (let [station (get stations (:station p))
+                      started (/ qty (effective-yield station yield-mult))
+                      labor (* started (/ (double (or (:labor-minutes p) 0)) 60.0)
+                               (double (:labor-rate-per-hour station)))]
+                  {:id id :kind :assembly :name (:name p)
+                   :station (:station p)
+                   :qty qty :started started
+                   :yield (effective-yield station yield-mult)
+                   :material-cost 0.0 :tariff-cost 0.0
+                   :labor-cost labor :total-cost labor
+                   :lead-days (double (:lead-days p))
+                   :single-source? false})))))
+         total (reduce + 0.0 (map :total-cost rows))
+         lead (lead-time bom choices)]
+     {:batch batch
+      :total-cost total
+      :unit-cost (/ total (double batch))
+      :material-cost (reduce + 0.0 (map :material-cost rows))
+      :tariff-cost (reduce + 0.0 (map :tariff-cost rows))
+      :labor-cost (reduce + 0.0 (map :labor-cost rows))
+      :lead-days (:days lead)
+      :critical-path (:path lead)
+      :single-source (vec (map :id (filter :single-source? rows)))
+      :rows rows})))
+
+(defn curve
+  "Unit cost vs batch size: MOQ tiers and scrap make it fall in steps."
+  ([bom batches] (curve bom batches {}))
+  ([bom batches opts]
+   (mapv (fn [b]
+           (let [r (rollup bom b opts)]
+             {:batch b :unit-cost (:unit-cost r)
+              :total-cost (:total-cost r) :lead-days (:lead-days r)}))
+         batches)))
+
+(defn diff-rollups
+  "Delta of current vs baseline at the same batch size, per part."
+  ([baseline current batch] (diff-rollups baseline current batch {}))
+  ([baseline current batch opts]
+   (let [a (rollup baseline batch opts)
+         b (rollup current batch opts)
+         a-rows (into {} (map (fn [r] [(:id r) r]) (:rows a)))
+         b-rows (into {} (map (fn [r] [(:id r) r]) (:rows b)))
+         ids (distinct (concat (keys a-rows) (keys b-rows)))]
+     {:batch batch
+      :baseline-unit-cost (:unit-cost a)
+      :current-unit-cost (:unit-cost b)
+      :unit-cost-delta (- (:unit-cost b) (:unit-cost a))
+      :lead-days-delta (- (:lead-days b) (:lead-days a))
+      :rows (vec (sort-by (comp name :id)
+                          (map (fn [id]
+                                 (let [ra (get a-rows id) rb (get b-rows id)]
+                                   {:id id
+                                    :baseline-cost (double (or (:total-cost ra) 0.0))
+                                    :current-cost (double (or (:total-cost rb) 0.0))
+                                    :delta (- (double (or (:total-cost rb) 0.0))
+                                              (double (or (:total-cost ra) 0.0)))}))
+                               ids)))})))
+
+(defn fmt-money [x]
+  (let [cents (long (+ (* (double x) 100.0) (if (neg? x) -0.5 0.5)))
+        sign (if (neg? cents) "-" "")
+        a (if (neg? cents) (- cents) cents)
+        frac (mod a 100)]
+    (str sign (quot a 100) "." (when (< frac 10) "0") frac)))

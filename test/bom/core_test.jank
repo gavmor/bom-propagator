@@ -1,0 +1,71 @@
+(ns bom.core-test
+  (:require [bom.core :as bom]))
+
+(def model (bom/load-bom "examples/sensor-node.edn"))
+(def baseline (bom/load-bom "examples/sensor-node-baseline.edn"))
+
+(defn check [label expected actual]
+  (println (if (= expected actual) "ok  " "FAIL") label
+           (when (not= expected actual)
+             (str "expected " (pr-str expected) " got " (pr-str actual))))
+  (= expected actual))
+
+(defn approx [label expected actual]
+  (let [ok (< (if (neg? (- expected actual)) (- actual expected)
+                  (- expected actual))
+              0.01)]
+    (println (if ok "ok  " "FAIL") label
+             (when-not ok (str "expected ~" expected " got " actual)))
+    ok))
+
+(defn -main [& args]
+  (let [r100 (bom/rollup model 100)
+        r1000 (bom/rollup model 1000)
+        curve (bom/curve model [10 100 1000 5000])
+        d (bom/diff-rollups baseline model 500)
+        alt (bom/rollup model 100 {:vendor-choices {:mcu :globex}})
+        results
+        [(check "valid" true (:valid? (bom/validate model)))
+         (check "baseline valid" true (:valid? (bom/validate baseline)))
+         (check "invalid accumulates errors" true
+                (< 1 (count (:errors (bom/validate
+                                      {:root :nope
+                                       :parts [{:id :a :kind :widget}]
+                                       :stations [{:id :s :yield 2}]})))))
+         ;; MOQ tiers: bigger batch, cheaper unit (stepwise, not blended)
+         (check "unit cost falls with batch" true
+                (> (:unit-cost (first curve)) (:unit-cost (last curve))))
+         (check "curve monotonic non-increasing" true
+                (apply >= (map :unit-cost curve)))
+         ;; scrap: demand exceeds batch through yield chain
+         (check "scrap inflates component demand" true
+                (> (:qty (first (filter #(= :mcu (:id %)) (:rows r100))))
+                   100.0))
+         ;; critical path runs through longest-lead component (radio, 56d)
+         (check "critical path includes radio" true
+                (boolean (some #(= :radio %) (:critical-path r100))))
+         (approx "lead days" 65.0 (:lead-days r100))
+         (check "single-source flags radio" true
+                (boolean (some #(= :radio %) (:single-source r100))))
+         (check "mcu has alternate, not single-source" false
+                (boolean (some #(= :mcu %) (:single-source r100))))
+         ;; alternate vendor: pricier part, shorter lead path via mcu? radio
+         ;; still dominates; cost must move, vendor recorded
+         (check "alternate vendor recorded" :globex
+                (:vendor (first (filter #(= :mcu (:id %)) (:rows alt)))))
+         (check "alternate costs more at batch 100" true
+                (> (:unit-cost alt) (:unit-cost r100)))
+         ;; tariff multiplier only touches tariff layer
+         (check "tariff multiplier moves total" true
+                (> (:total-cost (bom/rollup model 100 {:tariff-multiplier 2.0}))
+                   (:total-cost r100)))
+         (check "yield multiplier moves total" true
+                (< (:total-cost (bom/rollup model 100 {:yield-multiplier 1.02}))
+                   (:total-cost r100)))
+         ;; baseline diff: v2 cheaper than v1 at batch 500
+         (check "diff delta negative" true (neg? (:unit-cost-delta d)))
+         (check "fmt-money" "12.30" (bom/fmt-money 12.3))
+         (check "fmt-money negative" "-0.05" (bom/fmt-money -0.05))]]
+    (println (if (every? true? results) "ALL PASS" "FAILURES"))
+    (when-not (every? true? results)
+      (throw (ex-info "test failures" {})))))
