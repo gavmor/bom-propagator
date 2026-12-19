@@ -11,6 +11,8 @@ rates, tariff rates, lead times. Every figure is derived from those
 explicit layers -- no blended inputs. Scrap propagates demand, price
 tiers break at order quantity, lead time is the critical path.
 
+![BOM Studio](docs/bom-studio.png)
+
 ## Binaries
 
 - `bom` (console): `validate`, `quote <bom.edn> <batch>`,
