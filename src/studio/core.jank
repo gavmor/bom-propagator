@@ -279,7 +279,7 @@
           (node-select! i))
         (when (contains? critical (:id p))
           (node-title-color! 0.851 0.467 0.024))
-        (node-begin i (str (:name p)
+        (node-begin i (str (if (> (count (:name p)) 24) (subs (:name p) 0 24) (:name p))
                            (when (:single-source? row-cost) "  1-SRC")))
         (when (contains? critical (:id p)) (node-title-color-pop!))
         (node-input (+ 100 (* i 2))
