@@ -1,48 +1,87 @@
 (ns studio.core
-  "BOM Studio: node-canvas DAG, batch/yield/tariff sliders, vendor
-   alternate switches, cost-vs-volume plot, rollup table with deltas
-   against a baseline revision. Workspace directory (env
-   BOM_WORKSPACE, default examples/) is scanned for known sidecar
-   .edn files -- no file picker in the kit."
+  "BOM Studio: viewport-locked 1080p layout. Header/KPI bar, left
+   control rail, DAG canvas + cost plot side by side above a full
+   width delta table. All child rects computed from the viewport
+   each frame; outer scrolling disabled. Workspace directory (env
+   BOM_WORKSPACE, default examples/) scanned via fs.list_dir."
   (:require [bom.core :as bom])
   (:include "plot_bridge.hpp")
   (:include "fs_bridge.hpp")
   (:include "cstdlib")
   (:refer-global :rename {std.getenv getenv
                           ui.set_light_style set-light-style!
-                          ui.begin_window begin-window
-                          ui.end_window end-window
+                          ui.set_dark_style set-dark-style!
+                          ui.viewport_width viewport-w
+                          ui.viewport_height viewport-h
+                          ui.begin_root begin-root
+                          ui.end_root end-root
+                          ui.begin_pane begin-pane
+                          ui.end_pane end-pane
+                          ui.same_line same-line
+                          ui.same_line_at same-line-at
+                          ui.set_next_item_width set-item-width
                           ui.text text
+                          ui.text_colored text-colored
+                          ui.selectable selectable
                           ui.slider_double slider
                           ui.combo_search combo-search
                           ui.toggle toggle
                           ui.button button
+                          ui.button_width button-width
+                          ui.dummy dummy
                           ui.separator separator
-                          ui.same_line same-line
-                          ui.begin_table begin-table
+                          ui.begin_table_ex begin-table
+                          ui.table_setup_column setup-column
+                          ui.table_headers_row headers-row
                           ui.table_next_row table-next-row
                           ui.table_next_column table-next-column
                           ui.end_table end-table
                           ui.nodes_begin nodes-begin
                           ui.nodes_end nodes-end
-                          ui.node_begin node-begin
+                          ui.node_begin_static node-begin
+                          ui.node_set_pos node-set-pos
                           ui.node_end node-end
                           ui.node_input node-input
                           ui.node_output node-output
                           ui.node_link node-link
-                          ui.series_clear series-clear!
-                          ui.series_push series-push!
-                          ui.begin_plot begin-plot
-                          ui.plot_line plot-line
+                          ui.node_selected node-selected?
+                          ui.node_select node-select!
+                          ui.node_clear_selection node-clear-selection!
+                          ui.node_title_color node-title-color!
+                          ui.node_title_color_pop node-title-color-pop!
+                          ui.named_series_clear series-clear!
+                          ui.named_series_push series-push!
+                          ui.begin_plot_ex begin-plot
+                          ui.plot_named_line plot-line
+                          ui.plot_named_segments plot-segments
+                          ui.plot_vline plot-vline
                           ui.end_plot end-plot
-                          ui.begin_child begin-child
-                          ui.end_child end-child
                           fs.list_dir list-dir}))
 
 (defonce state
-  (atom {:model nil :baseline nil :frames 0
-         :batch 250.0 :yield-mult 1.0 :tariff-mult 1.0
-         :vendor-choices {} :file "sensor-node.edn"}))
+  (atom {:model nil :baseline nil :frames 0 :dark? false
+         :batch 250.0 :yield-mult 1.0 :tariff-add 0.0
+         :vendor-choices {} :file "sensor-node.edn"
+         :baseline-file "sensor-node-baseline.edn" :files []
+         :selected-node-id nil :plot-mode :curve
+         :critical-only? false :changed-only? false :dag-fit-key nil}))
+
+;; semantic colors
+(def amber [0.851 0.467 0.024])
+(def crimson [0.863 0.149 0.149])
+(def teal [0.024 0.588 0.412])
+(def rail-bg [0.949 0.957 0.969])
+(def white [1.0 1.0 1.0])
+(def ink [0.12 0.14 0.18])
+
+(defn- colored [[r g b] s] (text-colored r g b s))
+(defn- pane [id w h scroll? [r g b]] (begin-pane id w h scroll? r g b))
+(defn- clamp [x lo hi] (max lo (min hi x)))
+(defn- money [x] (str "$" (bom/fmt-money x)))
+(defn- signed-money [x]
+  (str (when (pos? x) "+") (when (neg? x) "-") "$"
+       (bom/fmt-money (if (neg? x) (- x) x))))
+(defn- pct [x] (str (bom/fmt-money (* 100.0 x)) "%"))
 
 (declare workspace)
 (defn- split-lines [s]
@@ -70,14 +109,17 @@
        (catch cpp/std.exception _ nil)
        (catch cpp/jank.runtime.object_ref _ nil)))
 
+(defn- load-files! []
+  (let [dir (workspace)
+        found (vec (filter #(try-load (str dir "/" %)) (scan-workspace)))]
+    (swap! state assoc
+           :files found
+           :model (try-load (str dir "/" (:file @state)))
+           :baseline (try-load (str dir "/" (:baseline-file @state)))
+           :dag-fit-key nil)))
+
 (defn- ensure-loaded! []
-  (when-not (:model @state)
-    (let [dir (workspace)
-          found (filter #(try-load (str dir "/" %)) (scan-workspace))]
-      (swap! state assoc
-             :files (vec found)
-             :model (try-load (str dir "/" (:file @state)))
-             :baseline (try-load (str dir "/sensor-node-baseline.edn"))))))
+  (when-not (:model @state) (load-files!)))
 
 (defn- depth-map [model]
   (let [by-id (bom/parts-by-id model)]
@@ -88,124 +130,304 @@
                   (inc (apply max (map #(depth (:id %)) (:children p)))))))]
       (into {} (map (fn [p] [(:id p) (depth (:id p))]) (:parts model))))))
 
+(defn- tree-rows
+  "DFS from root: [part indent] pairs for the hierarchy column."
+  [model]
+  (let [by-id (bom/parts-by-id model)]
+    (letfn [(walk [id indent]
+              (let [p (get by-id id)]
+                (cons [p indent]
+                      (mapcat #(walk (:id %) (inc indent))
+                              (:children p)))))]
+      (vec (walk (:root model) 0)))))
+
+(defn- opts-of [s]
+  {:yield-multiplier (:yield-mult s)
+   :tariff-add-on (:tariff-add s)
+   :vendor-choices (:vendor-choices s)})
+
+(defn- header! [s r d inner-w]
+  (pane "header" inner-w 52.0 false rail-bg)
+  (set-item-width 210.0)
+  (let [chosen (combo-search "##bom" (:file s)
+                             (apply str (interpose "," (:files s))))]
+    (when (and (seq chosen) (not= chosen (:file s)))
+      (swap! state assoc :file chosen) (load-files!)))
+  (same-line)
+  (set-item-width 210.0)
+  (let [chosen (combo-search "##baseline" (:baseline-file s)
+                             (apply str (interpose "," (:files s))))]
+    (when (and (seq chosen) (not= chosen (:baseline-file s)))
+      (swap! state assoc :baseline-file chosen) (load-files!)))
+  (same-line)
+  (when (button "Reset")
+    (swap! state assoc :batch 250.0 :yield-mult 1.0 :tariff-add 0.0
+           :vendor-choices {} :selected-node-id nil))
+  (same-line)
+  (when (button (if (:dark? s) "Light" "Dark"))
+    (if (:dark? s) (set-light-style!) (set-dark-style!))
+    (swap! state update :dark? not))
+  (same-line-at (- inner-w 760.0))
+  (colored ink (str "Unit Cost " (money (:unit-cost r))
+                    "  (Mat " (money (/ (:material-cost r) (:batch r)))
+                    " Tar " (money (/ (:tariff-cost r) (:batch r)))
+                    " Lab " (money (/ (:labor-cost r) (:batch r))) ")"))
+  (same-line)
+  (colored amber (str "| Lead " (long (:lead-days r)) "d"))
+  (same-line)
+  (when d
+    (colored (if (neg? (:unit-cost-delta d)) teal crimson)
+             (str "| Baseline " (signed-money (:unit-cost-delta d))
+                  " (" (pct (/ (:unit-cost-delta d)
+                               (:baseline-unit-cost d))) ")"))
+    (same-line))
+  (colored crimson (str "| Risk " (count (:single-source r)) " single-source"))
+  (end-pane))
+
+(defn- rail! [s model r rail-w body-h]
+  (pane "rail" rail-w body-h false rail-bg)
+  (text "Scenario")
+  (swap! state assoc :batch
+         (slider "batch" (:batch s) 1.0 5000.0))
+  (doseq [preset [1 100 250 1000 5000]]
+    (when (button-width (str preset) 48.0)
+      (swap! state assoc :batch (double preset)))
+    (same-line))
+  (dummy 0.0 2.0)
+  (swap! state assoc :yield-mult
+         (slider "yield x" (:yield-mult s) 0.90 1.05))
+  (swap! state assoc :tariff-add
+         (slider "tariff add" (:tariff-add s) 0.0 0.50))
+  (text (str "batch " (long (:batch s)) "  yield "
+             (pct (:yield-mult s)) "  tariff +" (pct (:tariff-add s))))
+  (separator)
+  (text "Vendor alternates")
+  (let [opts (opts-of s)
+        base-unit (:unit-cost r)]
+    (pane "vendors" (- rail-w 16.0) (- body-h 430.0) true white)
+    (doseq [p (:parts model)
+            :when (seq (:alternates p))]
+      (let [alt (first (:alternates p))
+            on (= (:vendor alt) (get (:vendor-choices s) (:id p)))
+            alt-opts (update opts :vendor-choices
+                             (fn [c] (if on (dissoc c (:id p))
+                                         (assoc c (:id p) (:vendor alt)))))
+            alt-r (bom/rollup model (long (:batch s)) alt-opts)
+            impact (- (:unit-cost alt-r) base-unit)
+            lead-impact (- (:lead-days alt-r) (:lead-days r))
+            label (str (:name p) " via " (name (:vendor alt))
+                       " (" (signed-money impact) ", "
+                       (when (pos? lead-impact) "+")
+                       (long lead-impact) "d)")]
+        (when (= (:id p) (:selected-node-id s))
+          (colored teal ">> selected"))
+        (when (not= on (toggle label on))
+          (swap! state update :vendor-choices
+                 (fn [c] (if on (dissoc c (:id p))
+                             (assoc c (:id p) (:vendor alt))))))))
+    (end-pane))
+  (separator)
+  (swap! state assoc :critical-only?
+         (toggle "Critical path only" (:critical-only? s)))
+  (swap! state assoc :changed-only?
+         (toggle "Changed rows only" (:changed-only? s)))
+  (when (button "Clear selection")
+    (swap! state assoc :selected-node-id nil))
+  (when (button "Rescan workspace") (load-files!))
+  (end-pane))
+
+(defn- dag! [s model r rows-by-id dag-w dag-h]
+  (pane "dag" dag-w dag-h false white)
+  (text "Assembly DAG")
+  (let [depths (depth-map model)
+        max-depth (apply max (vals depths))
+        cols (inc max-depth)
+        per-col (frequencies (map #(- max-depth (get depths (:id %)))
+                                  (:parts model)))
+        max-rows (apply max (vals per-col))
+        card-w 175.0 card-h 86.0
+        step-x (if (> cols 1)
+                 (/ (- dag-w 48.0 card-w) (dec cols))
+                 0.0)
+        step-y (if (> max-rows 1)
+                 (/ (- dag-h 90.0 card-h) (dec max-rows))
+                 0.0)
+        fit-key [(:file s) (long dag-w) (long dag-h)]
+        fit? (not= fit-key (:dag-fit-key s))
+        counters (atom {})
+        index-of (into {} (map-indexed (fn [i p] [(:id p) i]) (:parts model)))
+        critical (set (:critical-path r))]
+    (nodes-begin)
+    (when fit? (node-clear-selection!))
+    (doseq [[i p] (map-indexed vector (:parts model))]
+      (let [col (- max-depth (get depths (:id p)))
+            row (get (swap! counters update col (fnil inc -1)) col)
+            row-cost (get rows-by-id (:id p))
+            x (+ 24.0 (* col step-x))
+            y (+ 10.0 (* row step-y)
+                 (if (= 1 (get per-col col)) (/ (- dag-h 90.0 card-h) 2.0) 0.0))]
+        (when fit? (node-set-pos i x y))
+        (when (and (= (:id p) (:selected-node-id s))
+                   (not (node-selected? i)))
+          (node-select! i))
+        (when (contains? critical (:id p))
+          (apply node-title-color! amber))
+        (node-begin i (str (:name p)
+                           (when (:single-source? row-cost) "  1-SRC")))
+        (when (contains? critical (:id p)) (node-title-color-pop!))
+        (node-input (+ 100 (* i 2))
+                    (str (long (:qty row-cost)) " pcs"
+                         (when (:unit-price row-cost)
+                           (str " @ " (money (:unit-price row-cost))))))
+        (node-output (+ 101 (* i 2))
+                     (str (long (:lead-days row-cost)) "d"
+                          (when (contains? critical (:id p)) " CP")))
+        (node-end)
+        (when (node-selected? i)
+          (when (not= (:id p) (:selected-node-id s))
+            (swap! state assoc :selected-node-id (:id p))))))
+    (let [links (atom 0)]
+      (doseq [p (:parts model)
+              c (:children p)]
+        (node-link (swap! links inc)
+                   (+ 101 (* 2 (get index-of (:id c))))
+                   (+ 100 (* 2 (get index-of (:id p)))))))
+    (nodes-end)
+    (when fit? (swap! state assoc :dag-fit-key fit-key)))
+  (end-pane))
+
+(defn- plot! [s model baseline plot-w plot-h]
+  (pane "plot" plot-w plot-h false white)
+  (when (button-width "Unit Curve" 110.0)
+    (swap! state assoc :plot-mode :curve))
+  (same-line)
+  (when (button-width "Cost Split" 110.0)
+    (swap! state assoc :plot-mode :split))
+  (let [opts (opts-of s)
+        batches [1 2 5 10 25 50 100 250 500 1000 2500 5000]
+        rows (mapv (fn [b] (bom/rollup model b opts)) batches)]
+    (series-clear! "unit") (series-clear! "baseline")
+    (series-clear! "mat") (series-clear! "tar") (series-clear! "lab")
+    (doseq [[b row] (map vector batches rows)]
+      (series-push! "unit" (double b) (:unit-cost row))
+      (series-push! "mat" (double b) (/ (:material-cost row) b))
+      (series-push! "tar" (double b) (/ (:tariff-cost row) b))
+      (series-push! "lab" (double b) (/ (:labor-cost row) b)))
+    (when baseline
+      ;; dashed baseline: segment pairs with gaps in log space
+      (let [brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
+                        batches)]
+        (doseq [[[b1 y1] [b2 y2]] (partition 2 1 brows)]
+          (series-push! "baseline" (double b1) y1)
+          (series-push! "baseline" (double b2) y2))))
+    (when (begin-plot "unit cost vs batch" (- plot-w 16.0) (- plot-h 76.0) true)
+      (if (= :split (:plot-mode s))
+        (do (plot-line "mat" "material" 0.12 0.14 0.18 2.0)
+            (plot-line "tar" "tariff" 0.863 0.149 0.149 2.0)
+            (plot-line "lab" "labor" 0.851 0.467 0.024 2.0))
+        (do (when baseline
+              (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
+            (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
+      (apply plot-vline (:batch s) "batch" teal)
+      (end-plot)))
+  (end-pane))
+
+(defn- table! [s model r d rows-by-id table-w table-h]
+  (pane "table" table-w table-h false white)
+  (text "Rollup & delta vs baseline")
+  (let [batch (double (:batch r))
+        d-by-id (when d (into {} (map (fn [row] [(:id row) row]) (:rows d))))
+        critical (set (:critical-path r))]
+    (when (begin-table "rollup" 11 (- table-h 44.0))
+      (setup-column "Part / Assembly" 0.0)
+      (setup-column "Vendor" 150.0)
+      (setup-column "Demand" 100.0)
+      (setup-column "Tier Price" 95.0)
+      (setup-column "Mat/u" 85.0)
+      (setup-column "Tariff/u" 85.0)
+      (setup-column "Labor/u" 85.0)
+      (setup-column "Total/u" 95.0)
+      (setup-column "Lead" 70.0)
+      (setup-column "Flags" 95.0)
+      (setup-column "Delta vs Base" 115.0)
+      (headers-row)
+      (doseq [[p indent] (tree-rows model)
+              :let [row (get rows-by-id (:id p))
+                    delta (when d-by-id
+                            (/ (:delta (get d-by-id (:id p))) batch))]
+              :when (and row
+                         (or (not (:critical-only? s))
+                             (contains? critical (:id p)))
+                         (or (not (:changed-only? s))
+                             (and delta (> (if (neg? delta) (- delta) delta)
+                                           0.005))))]
+        (table-next-row)
+        (table-next-column)
+        (when (selectable (str (apply str (repeat indent "  "))
+                               (when (pos? indent) "- ")
+                               (:name p) "##" (name (:id p)))
+                          (= (:id p) (:selected-node-id s)))
+          (swap! state assoc :selected-node-id (:id p)))
+        (table-next-column)
+        (text (str (name (or (:vendor row) (:station row)))))
+        (table-next-column) (text (str (long (:qty row))))
+        (table-next-column)
+        (text (if (:unit-price row) (money (:unit-price row)) "-"))
+        (table-next-column) (text (money (/ (:material-cost row) batch)))
+        (table-next-column) (text (money (/ (:tariff-cost row) batch)))
+        (table-next-column) (text (money (/ (:labor-cost row) batch)))
+        (table-next-column) (text (money (/ (:total-cost row) batch)))
+        (table-next-column) (text (str (long (:lead-days row)) "d"))
+        (table-next-column)
+        (colored (cond (:single-source? row) crimson
+                       (contains? critical (:id p)) amber
+                       :else ink)
+                 (str (when (contains? critical (:id p)) "CP ")
+                      (when (:single-source? row) "1-SRC")))
+        (table-next-column)
+        (if delta
+          (colored (if (neg? delta) teal crimson) (signed-money delta))
+          (text "-")))
+      (end-table)))
+  (end-pane))
+
 (defn draw-frame! []
   (ensure-loaded!)
-  (when (and (= 0 (:frames @state)) (not (getenv "BOM_STUDIO_DARK")))
-    (set-light-style!))
+  (when (and (= 0 (:frames @state)) (getenv "BOM_STUDIO_DARK"))
+    (set-dark-style!) (swap! state assoc :dark? true))
+  (when (= 0 (:frames @state))
+    (when-not (:dark? @state) (set-light-style!)))
   (swap! state update :frames inc)
-  (let [{:keys [model baseline batch yield-mult tariff-mult
-                vendor-choices files file]} @state]
-    (when (begin-window "BOM Studio")
-      (if-not model
+  (let [s @state
+        vw (viewport-w) vh (viewport-h)
+        inner-w (- vw 16.0) inner-h (- vh 16.0)
+        body-h (- inner-h 52.0 8.0)
+        rail-w (clamp (* 0.16 inner-w) 280.0 340.0)
+        right-w (- inner-w rail-w 8.0)
+        dag-w (* 0.625 (- right-w 8.0))
+        plot-w (- right-w dag-w 8.0)
+        dag-h (* 0.56 (- body-h 8.0))
+        table-h (- body-h dag-h 8.0)]
+    (when (begin-root "BOM Studio")
+      (if-not (:model s)
         (text (str "no BOM found in workspace " (workspace)))
-        (let [opts {:tariff-multiplier tariff-mult
-                    :yield-multiplier yield-mult
-                    :vendor-choices vendor-choices}
-              r (bom/rollup model (long batch) opts)
+        (let [model (:model s)
+              opts (opts-of s)
+              r (bom/rollup model (long (:batch s)) opts)
               rows-by-id (into {} (map (fn [row] [(:id row) row]) (:rows r)))
-              d (when baseline
-                  (bom/diff-rollups baseline model (long batch) opts))
-              d-by-id (when d
-                        (into {} (map (fn [row] [(:id row) row]) (:rows d))))]
-          (text (str (:id model) " v" (:version model)
-                     "  unit-cost " (bom/fmt-money (:unit-cost r))
-                     "  total " (bom/fmt-money (:total-cost r))
-                     "  lead-days " (:lead-days r)
-                     (when d (str "  delta vs baseline "
-                                  (bom/fmt-money (:unit-cost-delta d))
-                                  "/unit"))))
-          (text (str "critical-path " (pr-str (:critical-path r))
-                     "  single-source " (pr-str (:single-source r))))
-          (separator)
-          (let [chosen (combo-search "bom file" file
-                                     (apply str (interpose "," files)))]
-            (when (and (seq chosen) (not= chosen file))
-              (swap! state assoc :file chosen
-                     :model (try-load (str (workspace) "/" chosen)))))
-          (when (button "Rescan workspace")
-            (swap! state assoc :files (vec (filter #(try-load (str (workspace) "/" %))
-                                                   (scan-workspace)))))
-          (swap! state assoc
-                 :batch (slider "batch size" batch 1.0 5000.0)
-                 :yield-mult (slider "yield multiplier" yield-mult 0.90 1.05)
-                 :tariff-mult (slider "tariff multiplier" tariff-mult 0.0 3.0))
-          ;; vendor alternate switches
-          (doseq [p (:parts model)
-                  :when (seq (:alternates p))]
-            (let [alt (first (:alternates p))
-                  on (= (:vendor alt) (get vendor-choices (:id p)))]
-              (when (not= on (toggle (str (:id p) " via " (:vendor alt)
-                                          " (lead " (:lead-days alt) "d)")
-                                     on))
-                (swap! state update :vendor-choices
-                       (fn [c] (if on (dissoc c (:id p))
-                                   (assoc c (:id p) (:vendor alt))))))))
-          (separator)
-          ;; 2-column body: DAG left, plot+table right
-          (begin-child "dag-pane" 660.0 430.0)
-          (text "assembly DAG")
-          (let [depths (depth-map model)
-                max-depth (apply max (vals depths))
-                counters (atom {})]
-            (nodes-begin)
-            (doseq [[i p] (map-indexed vector (:parts model))]
-              (let [col (- max-depth (get depths (:id p)))
-                    row (get (swap! counters update col (fnil inc -1)) col)
-                    row-cost (get rows-by-id (:id p))]
-                (node-begin i (str (:id p) "  "
-                                   (bom/fmt-money (:total-cost row-cost)))
-                            (* col 240.0) (* row 110.0))
-                (node-input (+ 100 (* i 2)) "in")
-                (node-output (+ 101 (* i 2))
-                             (if (= :component (:kind p))
-                               (str (:vendor row-cost) " @"
-                                    (bom/fmt-money (:unit-price row-cost)))
-                               (str (:station p))))
-                (node-end)))
-            (let [index-of (into {} (map-indexed
-                                     (fn [i p] [(:id p) i]) (:parts model)))
-                  links (atom 0)]
-              (doseq [p (:parts model)
-                      c (:children p)]
-                (node-link (swap! links inc)
-                           (+ 101 (* 2 (get index-of (:id c))))
-                           (+ 100 (* 2 (get index-of (:id p)))))))
-            (nodes-end))
-          (end-child)
+              d (when (:baseline s)
+                  (bom/diff-rollups (:baseline s) model
+                                    (long (:batch s)) opts))]
+          (header! s r d inner-w)
+          (rail! s model r rail-w body-h)
+          (same-line-at (+ 16.0 rail-w))
+          (dag! s model r rows-by-id dag-w dag-h)
           (same-line)
-          (begin-child "right-pane" 520.0 430.0)
-          ;; cost vs volume
-          (series-clear!)
-          (doseq [row (bom/curve model [1 10 25 50 100 250 500 1000 2500 5000]
-                                 opts)]
-            (series-push! (double (:batch row)) (:unit-cost row)))
-          (when (begin-plot "unit cost vs batch size")
-            (plot-line "unit cost")
-            (end-plot))
-          (separator)
-          ;; rollup table with baseline deltas
-          (when (begin-table "rollup" 6)
-            (table-next-row)
-            (doseq [h ["part" "qty" "vendor/station" "unit price"
-                       "cost" "delta vs baseline"]]
-              (table-next-column) (text h))
-            (doseq [row (:rows r)]
-              (table-next-row)
-              (table-next-column) (text (str (:id row)))
-              (table-next-column) (text (bom/fmt-money (:qty row)))
-              (table-next-column) (text (str (or (:vendor row)
-                                                 (:station row))))
-              (table-next-column) (text (if (:unit-price row)
-                                          (bom/fmt-money (:unit-price row))
-                                          "-"))
-              (table-next-column) (text (bom/fmt-money (:total-cost row)))
-              (table-next-column)
-              (text (if d-by-id
-                      (bom/fmt-money (:delta (get d-by-id (:id row))))
-                      "-")))
-            (end-table))
-          (end-child))))
-    (end-window)))
+          (plot! s model (:baseline s) plot-w dag-h)
+          (dummy (+ rail-w 8.0) 1.0)
+          (same-line)
+          (table! s model r d rows-by-id right-w table-h)))
+    (end-root)))
 
 (defn -main [& args]
   (println "studio.core loaded; GUI entry is kit gui_main"))

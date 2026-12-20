@@ -169,7 +169,8 @@
                       tariff-rate (double (or (:tariff-rate offer)
                                               (:tariff-rate p) 0.0))
                       material (* qty price)
-                      tariff (* material tariff-rate tariff-mult)]
+                      tariff (* material (+ (* tariff-rate tariff-mult)
+                                        (double (get opts :tariff-add-on 0.0))))]
                   {:id id :kind :component :name (:name p)
                    :vendor (or (:vendor offer) (:vendor p))
                    :qty qty :unit-price price
