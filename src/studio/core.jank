@@ -19,6 +19,7 @@
                           ui.end_pane end-pane
                           ui.same_line same-line
                           ui.same_line_at same-line-at
+                          ui.set_cursor set-cursor
                           ui.set_next_item_width set-item-width
                           ui.text text
                           ui.text_colored text-colored
@@ -167,7 +168,7 @@
   (when (button (if (:dark? s) "Light" "Dark"))
     (if (:dark? s) (set-light-style!) (set-dark-style!))
     (swap! state update :dark? not))
-  (same-line-at (- inner-w 760.0))
+  (same-line-at (- inner-w 820.0))
   (colored ink (str "Unit Cost " (money (:unit-cost r))
                     "  (Mat " (money (/ (:material-cost r) (:batch r)))
                     " Tar " (money (/ (:tariff-cost r) (:batch r)))
@@ -215,7 +216,7 @@
             alt-r (bom/rollup model (long (:batch s)) alt-opts)
             impact (- (:unit-cost alt-r) base-unit)
             lead-impact (- (:lead-days alt-r) (:lead-days r))
-            label (str (:name p) " via " (name (:vendor alt))
+            label (str (name (:id p)) " via " (name (:vendor alt))
                        " (" (signed-money impact) ", "
                        (when (pos? lead-impact) "+")
                        (long lead-impact) "d)")]
@@ -242,7 +243,7 @@
   (let [depths (depth-map model)
         max-depth (apply max (vals depths))
         cols (inc max-depth)
-        per-col (frequencies (map #(- max-depth (get depths (:id %)))
+        per-col (frequencies (map #(get depths (:id %))
                                   (:parts model)))
         max-rows (apply max (vals per-col))
         card-w 175.0 card-h 86.0
@@ -260,7 +261,7 @@
     (nodes-begin)
     (when fit? (node-clear-selection!))
     (doseq [[i p] (map-indexed vector (:parts model))]
-      (let [col (- max-depth (get depths (:id p)))
+      (let [col (get depths (:id p))
             row (get (swap! counters update col (fnil inc -1)) col)
             row-cost (get rows-by-id (:id p))
             x (+ 24.0 (* col step-x))
@@ -317,7 +318,7 @@
       ;; dashed baseline: segment pairs with gaps in log space
       (let [brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
                         batches)]
-        (doseq [[[b1 y1] [b2 y2]] (partition 2 1 brows)]
+        (doseq [[[b1 y1] [b2 y2]] (partition 2 2 brows)]
           (series-push! "baseline" (double b1) y1)
           (series-push! "baseline" (double b2) y2))))
     (when (begin-plot "unit cost vs batch" (- plot-w 16.0) (- plot-h 76.0) true)
@@ -419,13 +420,13 @@
                   (bom/diff-rollups (:baseline s) model
                                     (long (:batch s)) opts))]
           (header! s r d inner-w)
+          (set-cursor 8.0 68.0)
           (rail! s model r rail-w body-h)
-          (same-line-at (+ 16.0 rail-w))
+          (set-cursor (+ 16.0 rail-w) 68.0)
           (dag! s model r rows-by-id dag-w dag-h)
-          (same-line)
+          (set-cursor (+ 24.0 rail-w dag-w) 68.0)
           (plot! s model (:baseline s) plot-w dag-h)
-          (dummy (+ rail-w 8.0) 1.0)
-          (same-line)
+          (set-cursor (+ 16.0 rail-w) (+ 76.0 dag-h))
           (table! s model r d rows-by-id right-w table-h))))
     (end-root)))
 
