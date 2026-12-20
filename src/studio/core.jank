@@ -216,12 +216,13 @@
             alt-r (bom/rollup model (long (:batch s)) alt-opts)
             impact (- (:unit-cost alt-r) base-unit)
             lead-impact (- (:lead-days alt-r) (:lead-days r))
-            label (str (name (:id p)) " via " (name (:vendor alt))
-                       " (" (signed-money impact) ", "
-                       (when (pos? lead-impact) "+")
-                       (long lead-impact) "d)")]
+            label (str (name (:id p)) " via " (name (:vendor alt)))]
         (when (= (:id p) (:selected-node-id s))
           (colored teal ">> selected"))
+        (colored (if (neg? impact) teal crimson)
+                 (str "    " (signed-money impact) "/unit, "
+                      (when (pos? lead-impact) "+")
+                      (long lead-impact) "d lead"))
         (when (not= on (toggle label on))
           (swap! state update :vendor-choices
                  (fn [c] (if on (dissoc c (:id p))
@@ -242,10 +243,10 @@
   (text "Assembly DAG")
   (let [depths (depth-map model)
         max-depth (apply max (vals depths))
-        cols (inc max-depth)
+        cols (+ 2 max-depth)
         per-col (frequencies (map #(get depths (:id %))
                                   (:parts model)))
-        max-rows (apply max (vals per-col))
+        max-rows 5
         card-w 175.0 card-h 86.0
         step-x (if (> cols 1)
                  (/ (- dag-w 48.0 card-w) (dec cols))
@@ -261,8 +262,12 @@
     (nodes-begin)
     (when fit? (node-clear-selection!))
     (doseq [[i p] (map-indexed vector (:parts model))]
-      (let [col (get depths (:id p))
-            row (get (swap! counters update col (fnil inc -1)) col)
+      (let [depth (get depths (:id p))
+            depth-row (get (swap! counters update depth (fnil inc -1)) depth)
+            col (cond (and (= 0 depth) (>= depth-row 5)) 1
+                      (= 0 depth) 0
+                      :else (inc depth))
+            row (if (= 0 depth) (mod depth-row 5) depth-row)
             row-cost (get rows-by-id (:id p))
             x (+ 24.0 (* col step-x))
             y (+ 10.0 (* row step-y)
@@ -316,8 +321,10 @@
       (series-push! "lab" (double b) (/ (:labor-cost row) b)))
     (when baseline
       ;; dashed baseline: segment pairs with gaps in log space
-      (let [brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
-                        batches)]
+      (let [dense [1 2 3 5 8 12 18 27 40 60 90 135 200 300 450 675
+                   1000 1500 2250 3375 5000]
+            brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
+                        dense)]
         (doseq [[[b1 y1] [b2 y2]] (partition 2 2 brows)]
           (series-push! "baseline" (double b1) y1)
           (series-push! "baseline" (double b2) y2))))
