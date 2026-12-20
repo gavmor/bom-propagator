@@ -426,7 +426,7 @@
           (plot! s model (:baseline s) plot-w dag-h)
           (dummy (+ rail-w 8.0) 1.0)
           (same-line)
-          (table! s model r d rows-by-id right-w table-h)))
+          (table! s model r d rows-by-id right-w table-h))))
     (end-root)))
 
 (defn -main [& args]
