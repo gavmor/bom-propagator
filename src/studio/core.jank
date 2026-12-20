@@ -8,7 +8,11 @@
   (:include "plot_bridge.hpp")
   (:include "fs_bridge.hpp")
   (:include "cstdlib")
+  (:include "cmath")
   (:refer-global :rename {std.getenv getenv
+                          std.pow pow
+                          std.log log
+                          std.exp exp
                           ui.set_light_style set-light-style!
                           ui.set_dark_style set-dark-style!
                           ui.viewport_width viewport-w
@@ -215,7 +219,7 @@
                                          (assoc c (:id p) (:vendor alt)))))
             alt-r (bom/rollup model (long (:batch s)) alt-opts)
             impact (- (:unit-cost alt-r) base-unit)
-            lead-impact (- (:lead-days alt-r) (:lead-days r))
+            lead-impact (- (double (:lead-days alt)) (double (:lead-days p)))
             label (str (name (:id p)) " via " (name (:vendor alt)))]
         (when (= (:id p) (:selected-node-id s))
           (colored teal ">> selected"))
@@ -251,9 +255,7 @@
         step-x (if (> cols 1)
                  (/ (- dag-w 48.0 card-w) (dec cols))
                  0.0)
-        step-y (if (> max-rows 1)
-                 (/ (- dag-h 90.0 card-h) (dec max-rows))
-                 0.0)
+        step-y (/ (- dag-h 150.0) 4.0)
         fit-key [(:file s) (long dag-w) (long dag-h)]
         fit? (not= fit-key (:dag-fit-key s))
         counters (atom {})
@@ -267,11 +269,10 @@
             col (cond (and (= 0 depth) (>= depth-row 5)) 1
                       (= 0 depth) 0
                       :else (inc depth))
-            row (if (= 0 depth) (mod depth-row 5) depth-row)
+            row (if (= 0 depth) (mod depth-row 5) 2)
             row-cost (get rows-by-id (:id p))
             x (+ 24.0 (* col step-x))
-            y (+ 10.0 (* row step-y)
-                 (if (= 1 (get per-col col)) (/ (- dag-h 90.0 card-h) 2.0) 0.0))]
+            y (+ 8.0 (* row step-y))]
         (when fit? (node-set-pos i x y))
         (when (and (= (:id p) (:selected-node-id s))
                    (not (node-selected? i)))
@@ -325,9 +326,12 @@
                    1000 1500 2250 3375 5000]
             brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
                         dense)]
-        (doseq [[[b1 y1] [b2 y2]] (partition 2 2 brows)]
-          (series-push! "baseline" (double b1) y1)
-          (series-push! "baseline" (double b2) y2))))
+        (doseq [[[b1 y1] [b2 y2]] (partition 2 1 brows)]
+          (let [xm (exp (+ (log (double b1))
+                           (* 0.45 (- (log (double b2)) (log (double b1))))))
+                ym (+ y1 (* 0.45 (- y2 y1)))]
+            (series-push! "baseline" (double b1) y1)
+            (series-push! "baseline" xm ym)))))
     (when (begin-plot "unit cost vs batch" (- plot-w 16.0) (- plot-h 76.0) true)
       (if (= :split (:plot-mode s))
         (do (plot-line "mat" "material" 0.12 0.14 0.18 2.0)
