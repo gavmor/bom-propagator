@@ -271,7 +271,7 @@
                    (not (node-selected? i)))
           (node-select! i))
         (when (contains? critical (:id p))
-          (apply node-title-color! amber))
+          (node-title-color! 0.851 0.467 0.024))
         (node-begin i (str (:name p)
                            (when (:single-source? row-cost) "  1-SRC")))
         (when (contains? critical (:id p)) (node-title-color-pop!))
@@ -328,7 +328,7 @@
         (do (when baseline
               (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
             (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
-      (apply plot-vline (:batch s) "batch" teal)
+      (plot-vline (:batch s) "batch" 0.024 0.588 0.412)
       (end-plot)))
   (end-pane))
 
