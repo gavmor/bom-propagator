@@ -1,7 +1,7 @@
 # bom-propagator
 
 Parametric BOM & manufacturing cost/lead-time propagator, built on the
-[cljn-cosmo](https://github.com/gavmor/cljn-cosmo) kit (v0.3.0). Second
+[cljn-cosmo](https://github.com/gavmor/cljn-cosmo) kit (v0.3.3). Second
 demonstrative app for the kit: this repo is only `app.edn` + sources +
 examples; the kit owns the toolchain and build.
 
