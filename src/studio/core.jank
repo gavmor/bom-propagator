@@ -291,10 +291,7 @@
                   (fit-text (str (long (:qty row-cost)) " pcs"
                                  (when (:unit-price row-cost)
                                    (str " @ " (money (:unit-price row-cost))))
-                                 "  " (long (:lead-days row-cost)) "d"
-                                 (when (contains? (set (:critical-path r))
-                                                  (:id p))
-                                   " CP"))
+)
                             138.0))
         card-w (+ 30.0 (apply max 120.0
                               (map (fn [p]
@@ -420,17 +417,17 @@
     (let [narrow-table? (< table-w 820.0)]
     (when (begin-table "rollup" (if narrow-table? 8 11) (- table-h 44.0))
       (setup-column "Part / Assembly" 0.0)
-      (setup-column "Vendor" 132.0)
-      (setup-column "Demand" 72.0)
-      (setup-column "Tier" 82.0)
+      (setup-column "Vendor" 112.0)
+      (setup-column "Demand" 64.0)
+      (setup-column "Tier" 74.0)
       (when-not narrow-table?
         (setup-column "Mat/u" 76.0)
         (setup-column "Tar/u" 76.0)
         (setup-column "Lab/u" 76.0))
-      (setup-column "Total/u" 84.0)
-      (setup-column "Lead" 56.0)
-      (setup-column "Flags" 92.0)
-      (setup-column "Delta" 96.0)
+      (setup-column "Total/u" 78.0)
+      (setup-column "Lead" 50.0)
+      (setup-column "Flags" 86.0)
+      (setup-column "Delta" 86.0)
       (headers-row)
       (doseq [[p indent] (tree-rows model)
               :let [row (get rows-by-id (:id p))
