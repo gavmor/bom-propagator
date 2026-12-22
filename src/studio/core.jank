@@ -54,6 +54,9 @@
                           ui.node_clear_selection node-clear-selection!
                           ui.node_title_color node-title-color!
                           ui.node_title_color_pop node-title-color-pop!
+                          ui.text_width text-width
+                          ui.node_width node-width
+                          ui.node_height node-height
                           ui.named_series_clear series-clear!
                           ui.named_series_push series-push!
                           ui.begin_plot_ex begin-plot
@@ -151,42 +154,69 @@
    :tariff-add-on (:tariff-add s)
    :vendor-choices (:vendor-choices s)})
 
+(defn- fit-text
+  "Truncate s (with ..) until its measured B612 width fits max-w."
+  [s max-w]
+  (if (<= (text-width s) max-w)
+    s
+    (loop [n (count s)]
+      (let [t (str (subs s 0 n) "..")]
+        (if (or (<= n 1) (<= (text-width t) max-w))
+          t
+          (recur (dec n)))))))
+
 (defn- header! [s r d inner-w]
   (pane "header" inner-w 52.0 false rail-bg)
-  (set-item-width 210.0)
-  (let [chosen (combo-search "##bom" (:file s)
-                             (apply str (interpose "," (:files s))))]
-    (when (and (seq chosen) (not= chosen (:file s)))
-      (swap! state assoc :file chosen) (load-files!)))
-  (same-line)
-  (set-item-width 210.0)
-  (let [chosen (combo-search "##baseline" (:baseline-file s)
-                             (apply str (interpose "," (:files s))))]
-    (when (and (seq chosen) (not= chosen (:baseline-file s)))
-      (swap! state assoc :baseline-file chosen) (load-files!)))
-  (same-line)
-  (when (button "Reset")
-    (swap! state assoc :batch 250.0 :yield-mult 1.0 :tariff-add 0.0
-           :vendor-choices {} :selected-node-id nil))
-  (same-line)
-  (when (button (if (:dark? s) "Light" "Dark"))
-    (if (:dark? s) (set-light-style!) (set-dark-style!))
-    (swap! state update :dark? not))
-  (same-line-at (- inner-w 820.0))
-  (colored ink (str "Unit Cost " (money (:unit-cost r))
-                    "  (Mat " (money (/ (:material-cost r) (:batch r)))
-                    " Tar " (money (/ (:tariff-cost r) (:batch r)))
-                    " Lab " (money (/ (:labor-cost r) (:batch r))) ")"))
-  (same-line)
-  (colored amber (str "| Lead " (long (:lead-days r)) "d"))
-  (same-line)
-  (when d
-    (colored (if (neg? (:unit-cost-delta d)) teal crimson)
-             (str "| Baseline " (signed-money (:unit-cost-delta d))
-                  " (" (pct (/ (:unit-cost-delta d)
-                               (:baseline-unit-cost d))) ")"))
-    (same-line))
-  (colored crimson (str "| Risk " (count (:single-source r)) " single-source"))
+  (let [combo-w (clamp (+ 44.0 (apply max 0.0
+                                      (map text-width (:files s))))
+                       170.0 240.0)
+        ;; Short KPI under 1500px: full breakdown measured wider
+        ;; than the space left of the controls in B612 and
+        ;; overlapped them; never position by a fixed 820px guess.
+        wide? (>= inner-w 1500.0)
+        unit (str "Unit Cost " (money (:unit-cost r))
+                  (when wide?
+                    (str "  (Mat " (money (/ (:material-cost r) (:batch r)))
+                         " Tar " (money (/ (:tariff-cost r) (:batch r)))
+                         " Lab " (money (/ (:labor-cost r) (:batch r)))
+                         ")")))
+        lead (str "| Lead " (long (:lead-days r)) "d")
+        base (when d
+               (str "| Baseline " (signed-money (:unit-cost-delta d))
+                    " (" (pct (/ (:unit-cost-delta d)
+                                 (:baseline-unit-cost d))) ")"))
+        risk (str "| Risk " (count (:single-source r))
+                  (if wide? " single-source" " 1-SRC"))
+        kpi-w (+ (text-width unit) (text-width lead)
+                 (if base (text-width base) 0.0)
+                 (text-width risk) 36.0)
+        controls-end (+ (* 2.0 combo-w) 150.0)]
+    (set-item-width combo-w)
+    (let [chosen (combo-search "##bom" (:file s)
+                               (apply str (interpose "," (:files s))))]
+      (when (and (seq chosen) (not= chosen (:file s)))
+        (swap! state assoc :file chosen) (load-files!)))
+    (same-line)
+    (set-item-width combo-w)
+    (let [chosen (combo-search "##baseline" (:baseline-file s)
+                               (apply str (interpose "," (:files s))))]
+      (when (and (seq chosen) (not= chosen (:baseline-file s)))
+        (swap! state assoc :baseline-file chosen) (load-files!)))
+    (same-line)
+    (when (button "Reset")
+      (swap! state assoc :batch 250.0 :yield-mult 1.0 :tariff-add 0.0
+             :vendor-choices {} :selected-node-id nil))
+    (same-line)
+    (when (button (if (:dark? s) "Light" "Dark"))
+      (if (:dark? s) (set-light-style!) (set-dark-style!))
+      (swap! state update :dark? not))
+    (same-line-at (max controls-end (- inner-w kpi-w 8.0)))
+    (colored ink unit)
+    (same-line) (colored amber lead)
+    (when base
+      (same-line)
+      (colored (if (neg? (:unit-cost-delta d)) teal crimson) base))
+    (same-line) (colored crimson risk))
   (end-pane))
 
 (defn- rail! [s model r rail-w body-h]
@@ -195,7 +225,7 @@
   (swap! state assoc :batch
          (slider "batch" (:batch s) 1.0 5000.0))
   (doseq [preset [1 100 250 1000 5000]]
-    (when (button-width (str preset) 48.0)
+    (when (button-width (str preset) 44.0)
       (swap! state assoc :batch (double preset)))
     (same-line))
   (dummy 0.0 2.0)
@@ -244,48 +274,82 @@
 
 (defn- dag! [s model r rows-by-id dag-w dag-h]
   (pane "dag" dag-w dag-h false white)
-  (text "Assembly DAG")
+  (text "Assembly DAG (drag nodes; layout fits measured card size)")
   (let [depths (depth-map model)
-        max-depth (apply max (vals depths))
-        cols (+ 2 max-depth)
-        per-col (frequencies (map #(get depths (:id %))
-                                  (:parts model)))
-        max-rows 5
-        card-w 175.0 card-h 86.0
+        ;; Measured card: title/content truncated to a measured
+        ;; width, card-w from text-width -- never a fixed 175px
+        ;; guess that B612 text then overflows.
+        title-of (fn [p row-cost]
+                   (fit-text (str (:name p)
+                                  (when (:single-source? row-cost)
+                                    "  1-SRC"))
+                             158.0))
+        line-of (fn [p row-cost]
+                  (fit-text (str (long (:qty row-cost)) " pcs"
+                                 (when (:unit-price row-cost)
+                                   (str " @ " (money (:unit-price row-cost))))
+                                 "  " (long (:lead-days row-cost)) "d"
+                                 (when (contains? (set (:critical-path r))
+                                                  (:id p))
+                                   " CP"))
+                            158.0))
+        card-w (+ 30.0 (apply max 120.0
+                              (map (fn [p]
+                                     (max (text-width (title-of p (get rows-by-id (:id p))))
+                                          (text-width (line-of p (get rows-by-id (:id p))))))
+                                   (:parts model))))
+        card-h 82.0
+        rows (long (clamp (double (long (/ (- dag-h 64.0) card-h)))
+                          3.0 7.0))
+        components (filterv #(= 0 (get depths (:id %))) (:parts model))
+        assemblies (filterv #(pos? (get depths (:id %))) (:parts model))
+        ;; Unique column per group: components split into
+        ;; ceil(n/rows) sub-columns, then one column per assembly
+        ;; depth. (Old layout put depth-1 assembly in the second
+        ;; component column, row 2 -- exact overlap.)
+        comp-cols (long (/ (+ (count components) (dec rows)) rows))
+        asm-depths (vec (sort (distinct (map #(get depths (:id %))
+                                             assemblies))))
+        cols (+ comp-cols (count asm-depths))
         step-x (if (> cols 1)
-                 (/ (- dag-w 48.0 card-w) (dec cols))
+                 (max (+ card-w 22.0)
+                      (/ (- dag-w 36.0 card-w) (dec cols)))
                  0.0)
-        step-y (/ (- dag-h 150.0) 4.0)
-        fit-key [(:file s) (long dag-w) (long dag-h)]
+        fit-key [(:file s) (long dag-w) (long dag-h) rows cols]
         fit? (not= fit-key (:dag-fit-key s))
-        counters (atom {})
+        comp-index (into {} (map-indexed (fn [i p] [(:id p) i]) components))
+        asm-index (into {} (map-indexed (fn [i p] [(:id p) i]) assemblies))
         index-of (into {} (map-indexed (fn [i p] [(:id p) i]) (:parts model)))
-        critical (set (:critical-path r))]
+        critical (set (:critical-path r))
+        pos-of (fn [p]
+                 (let [depth (get depths (:id p))]
+                   (if (= 0 depth)
+                     (let [i (get comp-index (:id p))]
+                       [(quot i rows) (mod i rows)])
+                     (let [col (+ comp-cols
+                                  (get (into {} (map-indexed (fn [i d] [d i]) asm-depths)) depth))
+                           same (filterv #(= depth (get depths (:id %)))
+                                         assemblies)
+                           i (get (into {} (map-indexed (fn [j q] [(:id q) j]) same)) (:id p))
+                           ;; centre sparse assembly columns
+                           row (long (/ (- rows (count same)) 2.0))]
+                       [col (+ row i)]))))]
     (nodes-begin)
     (when fit? (node-clear-selection!))
     (doseq [[i p] (map-indexed vector (:parts model))]
-      (let [depth (get depths (:id p))
-            depth-row (get (swap! counters update depth (fnil inc -1)) depth)
-            col (cond (and (= 0 depth) (>= depth-row 5)) 1
-                      (= 0 depth) 0
-                      :else (inc depth))
-            row (if (= 0 depth) (mod depth-row 5) 2)
+      (let [[col row] (pos-of p)
             row-cost (get rows-by-id (:id p))
-            x (+ 24.0 (* col step-x))
-            y (+ 8.0 (* row step-y))]
+            x (+ 18.0 (* col step-x))
+            y (+ 10.0 (* row card-h))]
         (when fit? (node-set-pos i x y))
         (when (and (= (:id p) (:selected-node-id s))
                    (not (node-selected? i)))
           (node-select! i))
         (when (contains? critical (:id p))
           (node-title-color! 0.851 0.467 0.024))
-        (node-begin i (str (if (> (count (:name p)) 24) (subs (:name p) 0 24) (:name p))
-                           (when (:single-source? row-cost) "  1-SRC")))
+        (node-begin i (title-of p row-cost))
         (when (contains? critical (:id p)) (node-title-color-pop!))
-        (node-input (+ 100 (* i 2))
-                    (str (long (:qty row-cost)) " pcs"
-                         (when (:unit-price row-cost)
-                           (str " @ " (money (:unit-price row-cost))))))
+        (node-input (+ 100 (* i 2)) (line-of p row-cost))
         (node-output (+ 101 (* i 2))
                      (str (long (:lead-days row-cost)) "d"
                           (when (contains? critical (:id p)) " CP")))
@@ -352,16 +416,16 @@
         critical (set (:critical-path r))]
     (when (begin-table "rollup" 11 (- table-h 44.0))
       (setup-column "Part / Assembly" 0.0)
-      (setup-column "Vendor" 150.0)
-      (setup-column "Demand" 100.0)
-      (setup-column "Tier Price" 95.0)
-      (setup-column "Mat/u" 85.0)
-      (setup-column "Tariff/u" 85.0)
-      (setup-column "Labor/u" 85.0)
-      (setup-column "Total/u" 95.0)
-      (setup-column "Lead" 70.0)
-      (setup-column "Flags" 95.0)
-      (setup-column "Delta vs Base" 115.0)
+      (setup-column "Vendor" 132.0)
+      (setup-column "Demand" 72.0)
+      (setup-column "Tier" 82.0)
+      (setup-column "Mat/u" 76.0)
+      (setup-column "Tar/u" 76.0)
+      (setup-column "Lab/u" 76.0)
+      (setup-column "Total/u" 84.0)
+      (setup-column "Lead" 56.0)
+      (setup-column "Flags" 92.0)
+      (setup-column "Delta" 96.0)
       (headers-row)
       (doseq [[p indent] (tree-rows model)
               :let [row (get rows-by-id (:id p))
@@ -414,12 +478,17 @@
         vw (viewport-w) vh (viewport-h)
         inner-w (- vw 16.0) inner-h (- vh 16.0)
         body-h (- inner-h 52.0 8.0)
-        rail-w (clamp (* 0.16 inner-w) 280.0 340.0)
+        rail-w (clamp (* 0.16 inner-w) 252.0 340.0)
         right-w (- inner-w rail-w 8.0)
-        dag-w (* 0.625 (- right-w 8.0))
-        plot-w (- right-w dag-w 8.0)
-        dag-h (* 0.56 (- body-h 8.0))
-        table-h (- body-h dag-h 8.0)]
+        ;; Narrow window: DAG takes the full right width (measured
+        ;; cards cannot fit 5 columns beside the plot at 1280px in
+        ;; B612); plot moves beside the table below.
+        narrow? (< inner-w 1500.0)
+        dag-w (if narrow? right-w (* 0.625 (- right-w 8.0)))
+        plot-w (if narrow? 330.0 (- right-w dag-w 8.0))
+        dag-h (* (if narrow? 0.64 0.56) (- body-h 8.0))
+        table-h (- body-h dag-h 8.0)
+        table-w (if narrow? (- right-w plot-w 8.0) right-w)]
     (when (begin-root "BOM Studio")
       (if-not (:model s)
         (text (str "no BOM found in workspace " (workspace)))
@@ -435,10 +504,15 @@
           (rail! s model r rail-w body-h)
           (set-cursor (+ 16.0 rail-w) 68.0)
           (dag! s model r rows-by-id dag-w dag-h)
-          (set-cursor (+ 24.0 rail-w dag-w) 68.0)
-          (plot! s model (:baseline s) plot-w dag-h)
-          (set-cursor (+ 16.0 rail-w) (+ 76.0 dag-h))
-          (table! s model r d rows-by-id right-w table-h))))
+          (if narrow?
+            (do (set-cursor (+ 16.0 rail-w) (+ 76.0 dag-h))
+                (table! s model r d rows-by-id table-w table-h)
+                (set-cursor (+ 24.0 rail-w table-w) (+ 76.0 dag-h))
+                (plot! s model (:baseline s) plot-w table-h))
+            (do (set-cursor (+ 24.0 rail-w dag-w) 68.0)
+                (plot! s model (:baseline s) plot-w dag-h)
+                (set-cursor (+ 16.0 rail-w) (+ 76.0 dag-h))
+                (table! s model r d rows-by-id table-w table-h))))))
     (end-root)))
 
 (defn -main [& args]
