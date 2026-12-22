@@ -222,15 +222,18 @@
 (defn- rail! [s model r rail-w body-h]
   (pane "rail" rail-w body-h false rail-bg)
   (text "Scenario")
+  (set-item-width (- rail-w 92.0))
   (swap! state assoc :batch
          (slider "batch" (:batch s) 1.0 5000.0))
   (doseq [preset [1 100 250 1000 5000]]
-    (when (button-width (str preset) 44.0)
+    (when (button-width (str preset) 40.0)
       (swap! state assoc :batch (double preset)))
     (same-line))
   (dummy 0.0 2.0)
+  (set-item-width (- rail-w 92.0))
   (swap! state assoc :yield-mult
          (slider "yield x" (:yield-mult s) 0.90 1.05))
+  (set-item-width (- rail-w 110.0))
   (swap! state assoc :tariff-add
          (slider "tariff add" (:tariff-add s) 0.0 0.50))
   (text (str "batch " (long (:batch s)) "  yield "
@@ -283,7 +286,7 @@
                    (fit-text (str (:name p)
                                   (when (:single-source? row-cost)
                                     "  1-SRC"))
-                             158.0))
+                             138.0))
         line-of (fn [p row-cost]
                   (fit-text (str (long (:qty row-cost)) " pcs"
                                  (when (:unit-price row-cost)
@@ -292,14 +295,14 @@
                                  (when (contains? (set (:critical-path r))
                                                   (:id p))
                                    " CP"))
-                            158.0))
+                            138.0))
         card-w (+ 30.0 (apply max 120.0
                               (map (fn [p]
                                      (max (text-width (title-of p (get rows-by-id (:id p))))
                                           (text-width (line-of p (get rows-by-id (:id p))))))
                                    (:parts model))))
-        card-h 82.0
-        rows (long (clamp (double (long (/ (- dag-h 64.0) card-h)))
+        card-h 76.0
+        rows (long (clamp (double (long (/ (- dag-h 40.0) card-h)))
                           3.0 7.0))
         components (filterv #(= 0 (get depths (:id %))) (:parts model))
         assemblies (filterv #(pos? (get depths (:id %))) (:parts model))
@@ -414,14 +417,16 @@
   (let [batch (double (:batch r))
         d-by-id (when d (into {} (map (fn [row] [(:id row) row]) (:rows d))))
         critical (set (:critical-path r))]
-    (when (begin-table "rollup" 11 (- table-h 44.0))
+    (let [narrow-table? (< table-w 820.0)]
+    (when (begin-table "rollup" (if narrow-table? 8 11) (- table-h 44.0))
       (setup-column "Part / Assembly" 0.0)
       (setup-column "Vendor" 132.0)
       (setup-column "Demand" 72.0)
       (setup-column "Tier" 82.0)
-      (setup-column "Mat/u" 76.0)
-      (setup-column "Tar/u" 76.0)
-      (setup-column "Lab/u" 76.0)
+      (when-not narrow-table?
+        (setup-column "Mat/u" 76.0)
+        (setup-column "Tar/u" 76.0)
+        (setup-column "Lab/u" 76.0))
       (setup-column "Total/u" 84.0)
       (setup-column "Lead" 56.0)
       (setup-column "Flags" 92.0)
@@ -449,9 +454,10 @@
         (table-next-column) (text (str (long (:qty row))))
         (table-next-column)
         (text (if (:unit-price row) (money (:unit-price row)) "-"))
-        (table-next-column) (text (money (/ (:material-cost row) batch)))
-        (table-next-column) (text (money (/ (:tariff-cost row) batch)))
-        (table-next-column) (text (money (/ (:labor-cost row) batch)))
+        (when-not narrow-table?
+          (table-next-column) (text (money (/ (:material-cost row) batch)))
+          (table-next-column) (text (money (/ (:tariff-cost row) batch)))
+          (table-next-column) (text (money (/ (:labor-cost row) batch))))
         (table-next-column) (text (money (/ (:total-cost row) batch)))
         (table-next-column) (text (str (long (:lead-days row)) "d"))
         (table-next-column)
@@ -464,7 +470,7 @@
         (if delta
           (colored (if (neg? delta) teal crimson) (signed-money delta))
           (text "-")))
-      (end-table)))
+      (end-table))))
   (end-pane))
 
 (defn draw-frame! []
