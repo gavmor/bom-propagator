@@ -168,7 +168,7 @@
 (defn- header! [s r d inner-w]
   (pane "header" inner-w 52.0 false rail-bg)
   (let [combo-w (clamp (+ 44.0 (apply max 0.0
-                                      (map text-width (:files s))))
+                                      (map #(text-width %) (:files s))))
                        170.0 240.0)
         ;; Short KPI under 1500px: full breakdown measured wider
         ;; than the space left of the controls in B612 and
