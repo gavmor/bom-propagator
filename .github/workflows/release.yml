@@ -20,7 +20,7 @@ jobs:
     with:
       artifact-name: bom-ape
       test-command: |
-        "$JANK_BIN" --module-path src:test run-main bom.core-test
+        "$JANK_BIN" --module-path src:test:$KIT_DIR/lib run-main bom.core-test
 
   smoke-linux:
     needs: build

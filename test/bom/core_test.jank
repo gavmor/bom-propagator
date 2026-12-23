@@ -1,5 +1,6 @@
 (ns bom.core-test
-  (:require [bom.core :as bom]))
+  (:require [bom.core :as bom]
+            [kit.scenarios :as scenarios]))
 
 (def model (bom/load-bom "examples/sensor-node.edn"))
 (def baseline (bom/load-bom "examples/sensor-node-baseline.edn"))
@@ -17,6 +18,34 @@
     (println (if ok "ok  " "FAIL") label
              (when-not ok (str "expected ~" expected " got " actual)))
     ok))
+
+;; kit.scenarios adoption (kit 0.3.14): rollup as a step over
+;; env=model, state=last rollup. Catalog is data; the runner is
+;; the kit's, shared with depthcrawl's acceptance suites.
+(defn- bom-step [model _state cmd]
+  (case (:type cmd)
+    :rollup (if (pos? (:batch cmd))
+              [:valid (bom/rollup model (:batch cmd)
+                                  (:opts cmd {}))]
+              [:invalid {:code :bom/non-positive-batch}])
+    [:invalid {:code :bom/unknown-command}]))
+
+(def scenario-catalog
+  [{:name "scenario: unit cost falls with batch"
+    :context :bom :init nil
+    :cmds [{:type :rollup :batch 5000}]
+    :expect (fn [r] (< (:unit-cost r) 60.0))}
+   {:name "scenario: small batch dearer"
+    :context :bom :init nil
+    :cmds [{:type :rollup :batch 1}]
+    :expect (fn [r] (> (:unit-cost r) 70.0))}
+   {:name "scenario: non-positive batch invalid, then recovers"
+    :context :bom :init nil
+    :cmds [{:cmd {:type :rollup :batch 0}
+            :expect-invalid? true
+            :expect-code :bom/non-positive-batch}
+           {:type :rollup :batch 250}]
+    :expect (fn [r] (< 68.0 (:unit-cost r) 70.0))}])
 
 (defn -main [& args]
   (let [r100 (bom/rollup model 100)
@@ -65,7 +94,11 @@
          ;; baseline diff: v2 cheaper than v1 at batch 500
          (check "diff delta negative" true (neg? (:unit-cost-delta d)))
          (check "fmt-money" "12.30" (bom/fmt-money 12.3))
-         (check "fmt-money negative" "-0.05" (bom/fmt-money -0.05))]]
+         (check "fmt-money negative" "-0.05" (bom/fmt-money -0.05))]
+        results (into results
+                      (map (fn [[n ok]] (check n true ok))
+                           (scenarios/run-all model {:bom bom-step}
+                                              scenario-catalog)))]
     (println (if (every? true? results) "ALL PASS" "FAILURES"))
     (when-not (every? true? results)
       (throw (ex-info "test failures" {})))))
