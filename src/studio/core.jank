@@ -4,7 +4,8 @@
    width delta table. All child rects computed from the viewport
    each frame; outer scrolling disabled. Workspace directory (env
    BOM_WORKSPACE, default examples/) scanned via fs.list_dir."
-  (:require [bom.core :as bom])
+  (:require [bom.core :as bom]
+            [kit.diag :as diag])
   (:include "plot_bridge.hpp")
   (:include "fs_bridge.hpp")
   (:include "cstdlib")
@@ -471,6 +472,11 @@
   (end-pane))
 
 (defn draw-frame! []
+  (diag/ensure-init! "BOM_DEBUG" state
+                     (fn [s] {:model (boolean (:model s))
+                              :file (:file s)
+                              :selected (:selected-node-id s)
+                              :dark? (:dark? s)}))
   (ensure-loaded!)
   (when (and (= 0 (:frames @state)) (getenv "BOM_STUDIO_DARK"))
     (set-dark-style!) (swap! state assoc :dark? true))
