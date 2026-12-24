@@ -5,7 +5,8 @@
    each frame; outer scrolling disabled. Workspace directory (env
    BOM_WORKSPACE, default examples/) scanned via fs.list_dir."
   (:require [bom.core :as bom]
-            [kit.diag :as diag])
+            [kit.diag :as diag]
+            [kit.ui-facade :as facade])
   (:include "plot_bridge.hpp")
   (:include "fs_bridge.hpp")
   (:include "cstdlib")
@@ -65,7 +66,8 @@
                           ui.plot_named_segments plot-segments
                           ui.plot_vline plot-vline
                           ui.end_plot end-plot
-                          fs.list_dir list-dir}))
+                          fs.list_dir list-dir
+                          ui.elapsed_seconds elapsed-seconds}))
 
 (defonce state
   (atom {:model nil :baseline nil :frames 0 :dark? false
@@ -84,6 +86,26 @@
 (def ink [0.12 0.14 0.18])
 
 (defn- colored [[r g b] s] (text-colored r g b s))
+;; kit.ui-facade adoption: actions are descriptors with
+;; declared consequence; Reset is destructive (confirm-gated),
+;; renderer is this namespace (allowlisted in .ui-facade-allow).
+(defn- action-btn! [desc on-click]
+  (when (seq (facade/check-surface [desc]))
+    (text "[UI descriptor invalid]"))
+  (let [armed (:confirm-armed @state)
+        now (* 1000.0 (elapsed-seconds))
+        destructive? (= :destructive (:consequence desc))
+        armed? (facade/confirm-armed? armed (:id desc) now)
+        label (if (and destructive? armed?)
+                (str "Confirm: " (:label desc) "##" (name (:id desc)))
+                (facade/imgui-label desc))]
+    (when (button label)
+      (if destructive?
+        (let [[armed' outcome]
+              (facade/confirm-click armed (:id desc) now)]
+          (swap! state assoc :confirm-armed armed')
+          (when (= :confirmed outcome) (on-click)))
+        (on-click)))))
 (defn- pane [id w h scroll? [r g b]] (begin-pane id w h scroll? r g b))
 (defn- clamp [x lo hi] (max lo (min hi x)))
 (defn- money [x] (str "$" (bom/fmt-money x)))
@@ -204,13 +226,14 @@
       (when (and (seq chosen) (not= chosen (:baseline-file s)))
         (swap! state assoc :baseline-file chosen) (load-files!)))
     (same-line)
-    (when (button "Reset")
-      (swap! state assoc :batch 250.0 :yield-mult 1.0 :tariff-add 0.0
-             :vendor-choices {} :selected-node-id nil))
+    (action-btn! (facade/destructive :reset-scenario "Reset" nil)
+                 (fn [] (swap! state assoc :batch 250.0 :yield-mult 1.0
+                               :tariff-add 0.0 :vendor-choices {}
+                               :selected-node-id nil)))
     (same-line)
-    (when (button (if (:dark? s) "Light" "Dark"))
-      (if (:dark? s) (set-light-style!) (set-dark-style!))
-      (swap! state update :dark? not))
+    (action-btn! (facade/benign :theme (if (:dark? s) "Light" "Dark") nil)
+                 (fn [] (if (:dark? s) (set-light-style!) (set-dark-style!))
+                   (swap! state update :dark? not)))
     (same-line-at (max controls-end (- inner-w kpi-w 8.0)))
     (colored ink unit)
     (same-line) (colored amber lead)
@@ -271,9 +294,9 @@
          (toggle "Critical path only" (:critical-only? s)))
   (swap! state assoc :changed-only?
          (toggle "Changed rows only" (:changed-only? s)))
-  (when (button "Clear selection")
-    (swap! state assoc :selected-node-id nil))
-  (when (button "Rescan workspace") (load-files!))
+  (action-btn! (facade/benign :clear-selection "Clear selection" nil)
+                 (fn [] (swap! state assoc :selected-node-id nil)))
+  (action-btn! (facade/state-changing :rescan "Rescan workspace" nil) load-files!)
   (end-pane))
 
 (defn- dag! [s model r rows-by-id dag-w dag-h]
