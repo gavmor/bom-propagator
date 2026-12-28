@@ -6,6 +6,8 @@
    BOM_WORKSPACE, default examples/) scanned via fs.list_dir."
   (:require [bom.core :as bom]
             [kit.diag :as diag]
+            [kit.resource :as kres]
+            [kit.ui-components :as uic]
             [kit.ui-facade :as facade])
   (:include "plot_bridge.hpp")
   (:include "fs_bridge.hpp")
@@ -33,7 +35,6 @@
                           ui.slider_double slider
                           ui.combo_search combo-search
                           ui.toggle toggle
-                          ui.button button
                           ui.button_width button-width
                           ui.dummy dummy
                           ui.separator separator
@@ -66,46 +67,28 @@
                           ui.plot_named_segments plot-segments
                           ui.plot_vline plot-vline
                           ui.end_plot end-plot
-                          fs.list_dir list-dir
-                          ui.elapsed_seconds elapsed-seconds}))
+                          fs.list_dir list-dir}))
+
+(def ^:private studio-config (kres/read-edn! "bom/config.edn"))
+(def ^:private palette (:palette studio-config))
 
 (defonce state
-  (atom {:model nil :baseline nil :frames 0 :dark? false
-         :batch 250.0 :yield-mult 1.0 :tariff-add 0.0
-         :vendor-choices {} :file "sensor-node.edn"
-         :baseline-file "sensor-node-baseline.edn" :files []
-         :selected-node-id nil :plot-mode :curve
-         :critical-only? false :changed-only? false :dag-fit-key nil}))
+  (atom (:studio-initial-state studio-config)))
 
-;; semantic colors
-(def amber [0.851 0.467 0.024])
-(def crimson [0.863 0.149 0.149])
-(def teal [0.024 0.588 0.412])
-(def rail-bg [0.949 0.957 0.969])
-(def white [1.0 1.0 1.0])
-(def ink [0.12 0.14 0.18])
+;; semantic colors (loaded from DEFLATE-compressed /zip/bom/config.edn)
+(def amber (:amber palette))
+(def crimson (:crimson palette))
+(def teal (:teal palette))
+(def rail-bg (:rail-bg palette))
+(def white (:white palette))
+(def ink (:ink palette))
 
 (defn- colored [[r g b] s] (text-colored r g b s))
-;; kit.ui-facade adoption: actions are descriptors with
-;; declared consequence; Reset is destructive (confirm-gated),
-;; renderer is this namespace (allowlisted in .ui-facade-allow).
+
 (defn- action-btn! [desc on-click]
-  (when (seq (facade/check-surface [desc]))
-    (text "[UI descriptor invalid]"))
-  (let [armed (:confirm-armed @state)
-        now (* 1000.0 (elapsed-seconds))
-        destructive? (= :destructive (:consequence desc))
-        armed? (facade/confirm-armed? armed (:id desc) now)
-        label (if (and destructive? armed?)
-                (str "Confirm: " (:label desc) "##" (name (:id desc)))
-                (facade/imgui-label desc))]
-    (when (button label)
-      (if destructive?
-        (let [[armed' outcome]
-              (facade/confirm-click armed (:id desc) now)]
-          (swap! state assoc :confirm-armed armed')
-          (when (= :confirmed outcome) (on-click)))
-        (on-click)))))
+  (when (uic/render-action! (assoc desc :cmd (or (:cmd desc) (:id desc)))
+                            {:confirm-atom state})
+    (on-click)))
 (defn- pane [id w h scroll? [r g b]] (begin-pane id w h scroll? r g b))
 (defn- clamp [x lo hi] (max lo (min hi x)))
 (defn- money [x] (str "$" (bom/fmt-money x)))

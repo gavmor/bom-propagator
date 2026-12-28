@@ -2,14 +2,14 @@
   "Parametric BOM cost / lead-time propagation. Pure data in, pure data
    out: every figure is derived from explicit vendor price tiers,
    station yields, labor rates and tariff rates in the EDN model.
-   Nothing is a blended input.")
+   Nothing is a blended input."
+  (:require [kit.edn :as kedn]))
 
 (defn read-edn [s]
-  (binding [*read-eval* false]
-    (read-string s)))
+  (kedn/read-str! s))
 
 (defn load-bom [path]
-  (read-edn (slurp path)))
+  (kedn/read-file! path))
 
 (defn parts-by-id [bom]
   (into {} (map (fn [p] [(:id p) p]) (:parts bom))))
