@@ -1,0 +1,260 @@
+(ns studio.views-test
+  "Headless catamorphism tests for `studio.views` (Kit 0.4.11).
+   Uses `kit.ui-tree/fold-tree`, `collect-descriptors`, and `collect-surfaces`
+   with zero custom tree walkers and zero Xvfb."
+  (:require [bom.core :as bom]
+            [clojure.string :as str]
+            [kit.ui-facade :as facade]
+            [kit.ui-tree :as tree]
+            [studio.views :as views]))
+
+(def model (bom/load-bom "examples/sensor-node.edn"))
+(def baseline (bom/load-bom "examples/sensor-node-baseline.edn"))
+
+(defn check [label expected actual]
+  (println (if (= expected actual) "ok  " "FAIL") label
+           (when (not= expected actual)
+             (str "expected " (pr-str expected) " got " (pr-str actual))))
+  (= expected actual))
+
+(defn- collect-texts
+  "Collects all string leaves from a view tree via `kit.ui-tree/fold-tree`."
+  [t]
+  (let [concat-all (fn [xs] (reduce into [] xs))]
+    (tree/fold-tree {:empty      (fn [] [])
+                     :leaf       (fn [x] [(str x)])
+                     :descriptor (fn [_] [])
+                     :surface    (fn [_] [])
+                     :node       (fn [_ attrs child-accs]
+                                   (cond-> (concat-all child-accs)
+                                     (:text attrs) (conj (:text attrs))))
+                     :seq        concat-all}
+                    t)))
+
+(defn- collect-tags
+  "Collects all tagged vector keywords + attrs via `kit.ui-tree/fold-tree`."
+  [t]
+  (let [concat-all (fn [xs] (reduce into [] xs))]
+    (tree/fold-tree {:empty      (fn [] [])
+                     :leaf       (fn [_] [])
+                     :descriptor (fn [_] [])
+                     :surface    (fn [_] [])
+                     :node       (fn [tag attrs child-accs]
+                                   (into [[tag attrs]] (concat-all child-accs)))
+                     :seq        concat-all}
+                    t)))
+
+(defn- make-state [overrides]
+  (merge {:model            model
+          :baseline         baseline
+          :frames           1
+          :dark?            false
+          :batch            250.0
+          :yield-mult       1.0
+          :tariff-add       0.0
+          :vendor-choices   {}
+          :file             "sensor-node.edn"
+          :baseline-file    "sensor-node-baseline.edn"
+          :files            ["sensor-node.edn" "sensor-node-baseline.edn"]
+          :selected-node-id nil
+          :plot-mode        :curve
+          :critical-only?   false
+          :changed-only?    false
+          :dag-fit-key      nil}
+         overrides))
+
+(defn -main [& _args]
+  (let [s-wide       (make-state {})
+        s-selected   (make-state {:selected-node-id :mcu :dark? true})
+        s-crit-only  (make-state {:critical-only? true})
+        s-chg-only   (make-state {:changed-only? true})
+        s-no-base    (make-state {:baseline nil})
+
+        opts         (views/opts-of s-wide)
+        rollup       (bom/rollup model 250 opts)
+        rows-by-id   (into {} (map (fn [row] [(:id row) row]) (:rows rollup)))
+        diff         (bom/diff-rollups baseline model 250 opts)
+
+        wide-tree    (views/view-studio s-wide 1920.0 1080.0)
+        narrow-tree  (views/view-studio s-wide 1280.0 800.0)
+        sel-tree     (views/view-studio s-selected 1920.0 1080.0)
+        crit-tree    (views/view-studio s-crit-only 1920.0 1080.0)
+        chg-tree     (views/view-studio s-chg-only 1920.0 1080.0)
+        nobase-tree  (views/view-studio s-no-base 1920.0 1080.0)
+
+        wide-descs   (tree/collect-descriptors wide-tree)
+        narrow-descs (tree/collect-descriptors narrow-tree)
+        sel-descs    (tree/collect-descriptors sel-tree)
+        nobase-descs (tree/collect-descriptors nobase-tree)
+
+        wide-surfs   (tree/collect-surfaces wide-tree)
+        narrow-surfs (tree/collect-surfaces narrow-tree)
+        sel-surfs    (tree/collect-surfaces sel-tree)
+
+        desc-by-id   (into {} (map (fn [d] [(:id d) d]) wide-descs))
+        sel-by-id    (into {} (map (fn [d] [(:id d) d]) sel-descs))
+
+        wide-texts   (collect-texts wide-tree)
+        narrow-texts (collect-texts narrow-tree)
+        sel-texts    (collect-texts sel-tree)
+        nobase-texts (collect-texts nobase-tree)
+
+        wide-tags    (collect-tags wide-tree)
+        narrow-tags  (collect-tags narrow-tree)
+        wide-tag-set (set (map first wide-tags))
+
+        wide-tbl     (first (filter (fn [[tag _]] (= :table tag)) wide-tags))
+        narrow-tbl   (first (filter (fn [[tag _]] (= :table tag)) narrow-tags))
+
+        expected-base-delta (views/signed-money (:unit-cost-delta diff))
+        expected-unit-cost  (str "Unit Cost " (views/money (:unit-cost rollup)))
+        mcu-diff-row        (first (filter (fn [r] (= :mcu (:id r))) (:rows diff)))
+        expected-mcu-delta  (views/signed-money (/ (:delta mcu-diff-row) 250.0))
+
+        row-descs-of (fn [t]
+                       (vec (filter (fn [d]
+                                      (and (:id d)
+                                           (str/starts-with? (name (:id d)) "row-")))
+                                    (tree/collect-descriptors t))))
+
+        all-descs    (concat wide-descs narrow-descs sel-descs nobase-descs
+                             (tree/collect-descriptors crit-tree)
+                             (tree/collect-descriptors chg-tree))
+        all-surfs    (concat wide-surfs narrow-surfs sel-surfs
+                             (tree/collect-surfaces crit-tree)
+                             (tree/collect-surfaces chg-tree)
+                             (tree/collect-surfaces nobase-tree))
+
+        results
+        [(check "wide tree embeds descriptors" true (pos? (count wide-descs)))
+         (check "wide tree embeds validated surface" true (pos? (count wide-surfs)))
+         (check "all descriptors across all states pass facade/validate-descriptor"
+                true
+                (every? (fn [d] (facade/valid? (facade/validate-descriptor d)))
+                        all-descs))
+         (check "all surfaces across all states pass facade/validate-surface"
+                true
+                (every? (fn [s] (facade/valid? (facade/validate-surface s)))
+                        all-surfs))
+         (check "strictly applicative: zero fn closures in descriptor :cmd slots"
+                true
+                (every? (fn [d] (not (fn? (:cmd d)))) all-descs))
+
+         ;; Expected structural tags in view-studio
+         (check "view-studio contains :pane :row :table :tr :bom/dag :bom/cost-plot"
+                true
+                (every? (fn [t] (contains? wide-tag-set t))
+                        [:pane :row :table :tr :bom/dag :bom/cost-plot]))
+         (check "wide table uses 11 columns" 11 (:cols (second wide-tbl)))
+         (check "narrow table uses 8 columns" 8 (:cols (second narrow-tbl)))
+
+         ;; Expected interactive descriptors & closed command templates
+         (check "header :bom-file selection present" :selection (:kind (:bom-file desc-by-id)))
+         (check "header :baseline-file selection present" :selection (:kind (:baseline-file desc-by-id)))
+         (check "header :reset-scenario is destructive" true
+                (facade/destructive? (:reset-scenario desc-by-id)))
+         (check "header :theme label toggles with dark?"
+                ["Dark" "Light"]
+                [(:label (:theme desc-by-id)) (:label (:theme sel-by-id))])
+         (check "rail sliders present as :bounded-numeric"
+                [:bounded-numeric :bounded-numeric :bounded-numeric]
+                [(:kind (:batch desc-by-id))
+                 (:kind (:yield-mult desc-by-id))
+                 (:kind (:tariff-add desc-by-id))])
+         (check "rail vendor alternate toggles present"
+                [:toggle :toggle :toggle]
+                [(:kind (:alt-mcu desc-by-id))
+                 (:kind (:alt-sensor desc-by-id))
+                 (:kind (:alt-enclosure desc-by-id))])
+         (check "plot mode actions present"
+                [:action :action]
+                [(:kind (:plot-curve desc-by-id))
+                 (:kind (:plot-split desc-by-id))])
+         (check "clear-selection disabled when no node selected"
+                true
+                (string? (:disabled-reason (:clear-selection desc-by-id))))
+         (check "clear-selection enabled when node selected"
+                nil
+                (:disabled-reason (:clear-selection sel-by-id)))
+         (check "selected table row uses :selectable-active action style"
+                [:selectable :selectable-active]
+                [(:style (:row-mcu desc-by-id))
+                 (:style (:row-mcu sel-by-id))])
+
+         ;; Command template resolution via kit.ui-tree/resolve-cmd
+         (check "resolve-cmd :bom-file selection"
+                {:cmd :bom/set-file :file "sensor-node-baseline.edn"}
+                (tree/resolve-cmd (:cmd (:bom-file desc-by-id)) "sensor-node-baseline.edn"))
+         (check "resolve-cmd :batch slider"
+                {:cmd :ui/set :key :batch :value 1000.0}
+                (tree/resolve-cmd (:cmd (:batch desc-by-id)) 1000.0))
+         (check "resolve-cmd :alt-mcu toggle"
+                {:cmd :bom/set-vendor-alt :part-id :mcu :vendor :globex :on? true}
+                (tree/resolve-cmd (:cmd (:alt-mcu desc-by-id)) true))
+         (check "resolve-cmd :critical-only toggle"
+                {:cmd :ui/set :key :critical-only? :value true}
+                (tree/resolve-cmd (:cmd (:critical-only desc-by-id)) true))
+
+         ;; KPI & cost delta strings verified via catamorphism fold
+         (check "wide header contains full unit cost + breakdown"
+                true
+                (boolean (some (fn [t]
+                                 (and (str/includes? t expected-unit-cost)
+                                      (str/includes? t "(Mat ")
+                                      (str/includes? t "Tar ")
+                                      (str/includes? t "Lab ")))
+                               wide-texts)))
+         (check "narrow header omits wide breakdown"
+                false
+                (boolean (some (fn [t] (str/includes? t "(Mat ")) narrow-texts)))
+         (check "header contains formatted baseline unit-cost delta"
+                true
+                (boolean (some (fn [t]
+                                 (and (str/includes? t "| Baseline ")
+                                      (str/includes? t expected-base-delta)))
+                               wide-texts)))
+         (check "no-baseline header omits baseline KPI"
+                false
+                (boolean (some (fn [t] (str/includes? t "| Baseline ")) nobase-texts)))
+         (check "table contains per-part signed delta string for :mcu"
+                true
+                (boolean (some (fn [t] (= t expected-mcu-delta)) wide-texts)))
+         (check "rail shows alternate vendor impact strings"
+                true
+                (boolean (some (fn [t]
+                                 (and (str/includes? t "/unit, ")
+                                      (str/includes? t "d lead")))
+                               wide-texts)))
+         (check "rail highlights selected alternate part"
+                true
+                (boolean (some (fn [t] (= t ">> selected")) sel-texts)))
+
+         ;; Table filter behavior
+         (check "critical-only filters table rows"
+                true
+                (< (count (row-descs-of crit-tree))
+                   (count (row-descs-of wide-tree))))
+         (check "changed-only filters table rows"
+                true
+                (<= (count (row-descs-of chg-tree))
+                    (count (row-descs-of wide-tree))))
+
+         ;; Standalone view-header / view-rail / view-table contracts
+         (check "standalone view-header descriptors valid"
+                true
+                (every? (fn [d] (facade/valid? (facade/validate-descriptor d)))
+                        (tree/collect-descriptors
+                         (views/view-header s-wide rollup diff 1904.0))))
+         (check "standalone view-rail descriptors valid"
+                true
+                (every? (fn [d] (facade/valid? (facade/validate-descriptor d)))
+                        (tree/collect-descriptors
+                         (views/view-rail s-wide model rollup 304.0 1004.0))))
+         (check "standalone view-table descriptors valid"
+                true
+                (every? (fn [d] (facade/valid? (facade/validate-descriptor d)))
+                        (tree/collect-descriptors
+                         (views/view-table s-wide model rollup diff rows-by-id 1592.0 432.0))))]]
+    (println (if (every? true? results) "ALL PASS" "FAILURES"))
+    (when-not (every? true? results)
+      (throw (ex-info "studio.views-test failures" {})))))

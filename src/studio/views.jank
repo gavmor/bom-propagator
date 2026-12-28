@@ -1,0 +1,365 @@
+(ns studio.views
+  "Pure Initial Encoding of BOM Studio views (Kit 0.4.11).
+   Zero C++ / plot_bridge.hpp / ui.* imports, zero `case` / `for` / `doseq`
+   macros, and zero stateful closures inside returned Hiccup + `kit.ui-facade`
+   trees."
+  (:require [bom.core :as bom]
+            [kit.ui-facade :as facade]))
+
+;; ---------- pure formatting & model helpers ----------
+
+(defn clamp [x lo hi]
+  (max (double lo) (min (double hi) (double x))))
+
+(defn money [x]
+  (str "$" (bom/fmt-money x)))
+
+(defn signed-money [x]
+  (str (when (pos? x) "+")
+       (when (neg? x) "-")
+       "$"
+       (bom/fmt-money (if (neg? x) (- x) x))))
+
+(defn pct [x]
+  (str (bom/fmt-money (* 100.0 (double x))) "%"))
+
+(defn opts-of [s]
+  {:yield-multiplier (:yield-mult s)
+   :tariff-add-on    (:tariff-add s)
+   :vendor-choices   (:vendor-choices s)})
+
+(defn tree-rows
+  "DFS from root: [part indent] pairs for the hierarchy column."
+  [model]
+  (let [by-id (bom/parts-by-id model)]
+    (letfn [(walk [id indent]
+              (let [p (get by-id id)]
+                (cons [p indent]
+                      (mapcat (fn [c] (walk (:id c) (inc indent)))
+                              (:children p)))))]
+      (vec (walk (:root model) 0)))))
+
+(defn compute-layout
+  "Pure viewport-locked rect calculation for BOM Studio panes."
+  [vw vh]
+  (let [inner-w (- (double vw) 16.0)
+        inner-h (- (double vh) 16.0)
+        body-h  (- inner-h 52.0 8.0)
+        rail-w  (clamp (* 0.16 inner-w) 252.0 340.0)
+        right-w (- inner-w rail-w 8.0)
+        ;; Narrow window: DAG takes the full right width; plot moves beside
+        ;; the table below.
+        narrow? (< inner-w 1500.0)
+        dag-w   (if narrow? right-w (* 0.625 (- right-w 8.0)))
+        plot-w  (if narrow? 330.0 (- right-w dag-w 8.0))
+        dag-h   (* (if narrow? 0.64 0.56) (- body-h 8.0))
+        table-h (- body-h dag-h 8.0)
+        table-w (if narrow? (- right-w plot-w 8.0) right-w)
+        plot-h  (if narrow? table-h dag-h)]
+    {:vw      (double vw)
+     :vh      (double vh)
+     :inner-w inner-w
+     :inner-h inner-h
+     :body-h  body-h
+     :rail-w  rail-w
+     :right-w right-w
+     :narrow? narrow?
+     :dag-x   (+ 16.0 rail-w)
+     :dag-y   68.0
+     :dag-w   dag-w
+     :dag-h   dag-h
+     :table-x (+ 16.0 rail-w)
+     :table-y (+ 76.0 dag-h)
+     :table-w table-w
+     :table-h table-h
+     :plot-x  (if narrow? (+ 24.0 rail-w table-w) (+ 24.0 rail-w dag-w))
+     :plot-y  (if narrow? (+ 76.0 dag-h) 68.0)
+     :plot-w  plot-w
+     :plot-h  plot-h}))
+
+;; ---------- pure header / KPI view ----------
+
+(defn- ensure-option [options selected]
+  (let [base (vec (or options []))]
+    (if (some (fn [x] (= x selected)) base)
+      base
+      (conj base selected))))
+
+(defn- estimate-combo-width [files]
+  (let [max-chars (reduce (fn [m f] (max m (count (str f)))) 0 files)]
+    (clamp (+ 44.0 (* 8.5 (double max-chars))) 170.0 240.0)))
+
+(defn view-header
+  "Pure header / KPI bar view returning a Hiccup `:pane` with first-class
+   `kit.ui-facade` descriptors."
+  ([s r d inner-w]
+   (view-header s r d inner-w nil))
+  ([s r d inner-w combo-w-override]
+   (let [files     (vec (or (:files s) []))
+         bom-file  (or (:file s) "")
+         base-file (or (:baseline-file s) "")
+         bom-opts  (ensure-option files bom-file)
+         base-opts (ensure-option files base-file)
+         combo-w   (double (or combo-w-override
+                               (estimate-combo-width (into bom-opts base-opts))))
+         wide?     (>= (double inner-w) 1500.0)
+         batch     (double (:batch r))
+         unit      (str "Unit Cost " (money (:unit-cost r))
+                        (when wide?
+                          (str "  (Mat " (money (/ (:material-cost r) batch))
+                               " Tar " (money (/ (:tariff-cost r) batch))
+                               " Lab " (money (/ (:labor-cost r) batch))
+                               ")")))
+         lead      (str "| Lead " (long (:lead-days r)) "d")
+         base      (when d
+                     (str "| Baseline " (signed-money (:unit-cost-delta d))
+                          " (" (pct (/ (:unit-cost-delta d)
+                                       (:baseline-unit-cost d))) ")"))
+         risk      (str "| Risk " (count (:single-source r))
+                        (if wide? " single-source" " 1-SRC"))]
+     [:pane {:id "header" :w (double inner-w) :h 52.0 :border? true}
+      [:row
+       (assoc (facade/selection :bom-file "" bom-opts bom-file
+                                [:assoc {:cmd :bom/set-file} :file])
+              :width combo-w)
+       (assoc (facade/selection :baseline-file "" base-opts base-file
+                                [:assoc {:cmd :bom/set-baseline-file} :file])
+              :width combo-w)
+       (facade/destructive :reset-scenario "Reset" {:cmd :bom/reset-scenario})
+       (facade/benign :theme (if (:dark? s) "Light" "Dark")
+                      {:cmd :bom/toggle-theme})
+       [:text {:tone :default} unit]
+       [:text {:tone :warn} lead]
+       (when base
+         [:text {:tone (if (neg? (:unit-cost-delta d)) :ok :danger)} base])
+       [:text {:tone :danger} risk]]])))
+
+;; ---------- pure left control rail view ----------
+
+(def ^:private batch-presets [1 100 250 1000 5000])
+
+(defn- vendor-alt-block [s model opts base-unit p]
+  (when (seq (:alternates p))
+    (let [alt         (first (:alternates p))
+          on?         (= (:vendor alt) (get (:vendor-choices s) (:id p)))
+          alt-opts    (update opts :vendor-choices
+                              (fn [c] (if on?
+                                        (dissoc c (:id p))
+                                        (assoc c (:id p) (:vendor alt)))))
+          alt-r       (bom/rollup model (long (:batch s)) alt-opts)
+          impact      (- (:unit-cost alt-r) base-unit)
+          lead-impact (- (double (:lead-days alt)) (double (:lead-days p)))
+          label       (str (name (:id p)) " via " (name (:vendor alt)))
+          impact-str  (str "    " (signed-money impact) "/unit, "
+                           (when (pos? lead-impact) "+")
+                           (long lead-impact) "d lead")]
+      [:fragment
+       (when (= (:id p) (:selected-node-id s))
+         [:text {:tone :ok} ">> selected"])
+       [:text {:tone (if (neg? impact) :ok :danger)} impact-str]
+       (facade/toggle (keyword (str "alt-" (name (:id p))))
+                      label
+                      on?
+                      [:assoc {:cmd     :bom/set-vendor-alt
+                               :part-id (:id p)
+                               :vendor  (:vendor alt)}
+                       :on?])])))
+
+(defn view-rail
+  "Pure left control rail view returning a Hiccup `:pane` with sliders,
+   presets, alternate-vendor toggles, and a validated `facade/surface`."
+  [s model r rail-w body-h]
+  (let [opts      (opts-of s)
+        base-unit (:unit-cost r)
+        batch-val (clamp (double (:batch s)) 1.0 5000.0)
+        yield-val (clamp (double (:yield-mult s)) 0.90 1.05)
+        tar-val   (clamp (double (:tariff-add s)) 0.0 0.50)
+        slider-w  (max 80.0 (- (double rail-w) 92.0))
+        tar-w     (max 80.0 (- (double rail-w) 110.0))
+        presets   (mapv (fn [preset]
+                          (facade/benign (keyword (str "batch-" preset))
+                                         (str preset)
+                                         {:cmd   :ui/set
+                                          :key   :batch
+                                          :value (double preset)}
+                                         {:width 40.0}))
+                        batch-presets)
+        alt-nodes (vec (keep (fn [p] (vendor-alt-block s model opts base-unit p))
+                             (:parts model)))
+        rail-surface
+        (facade/surface
+         nil
+         [(facade/toggle :critical-only "Critical path only"
+                         (boolean (:critical-only? s))
+                         [:ui/set :critical-only?])
+          (facade/toggle :changed-only "Changed rows only"
+                         (boolean (:changed-only? s))
+                         [:ui/set :changed-only?])
+          (facade/benign :clear-selection "Clear selection"
+                         {:cmd :bom/clear-selection}
+                         (if (nil? (:selected-node-id s))
+                           {:disabled-reason "No node selected"}
+                           {}))
+          (facade/state-changing :rescan "Rescan workspace"
+                                 {:cmd :bom/rescan})])]
+    [:pane {:id "rail" :x 8.0 :y 68.0 :w (double rail-w) :h (double body-h) :border? true}
+     [:text "Scenario"]
+     (assoc (facade/bounded-numeric :batch "batch" batch-val 1.0 5000.0
+                                    [:ui/set :batch])
+            :width slider-w)
+     (into [:row] presets)
+     [:spacer {:h 2.0}]
+     (assoc (facade/bounded-numeric :yield-mult "yield x" yield-val 0.90 1.05
+                                    [:ui/set :yield-mult])
+            :width slider-w)
+     (assoc (facade/bounded-numeric :tariff-add "tariff add" tar-val 0.0 0.50
+                                    [:ui/set :tariff-add])
+            :width tar-w)
+     [:text (str "batch " (long (:batch s)) "  yield "
+                 (pct (:yield-mult s)) "  tariff +" (pct (:tariff-add s)))]
+     [:sep]
+     [:text "Vendor alternates"]
+     (into [:pane {:id      "vendors"
+                   :w       (max 100.0 (- (double rail-w) 16.0))
+                   :h       (max 80.0 (- (double body-h) 430.0))
+                   :scroll? true
+                   :border? true}]
+           alt-nodes)
+     [:sep]
+     rail-surface]))
+
+;; ---------- pure rollup & delta table view ----------
+
+(defn- table-header-row [narrow-table?]
+  (let [cols (cond-> ["Part / Assembly" "Vendor" "Demand" "Tier"]
+               (not narrow-table?) (into ["Mat/u" "Tar/u" "Lab/u"])
+               true                (into ["Total/u" "Lead" "Flags" "Delta"]))]
+    (into [:tr]
+          (mapv (fn [col] [:text {:tone :muted} col]) cols))))
+
+(defn- table-data-row [s rows-by-id batch d-by-id critical narrow-table? [p indent]]
+  (let [row   (get rows-by-id (:id p))
+        delta (when d-by-id
+                (when-let [dr (get d-by-id (:id p))]
+                  (/ (:delta dr) batch)))]
+    (when (and row
+               (or (not (:critical-only? s))
+                   (contains? critical (:id p)))
+               (or (not (:changed-only? s))
+                   (and delta (> (if (neg? delta) (- delta) delta) 0.005))))
+      (let [crit?      (contains? critical (:id p))
+            selected?  (= (:id p) (:selected-node-id s))
+            part-lbl   (str (apply str (repeat indent "  "))
+                            (when (pos? indent) "- ")
+                            (:name p))
+            part-act   (facade/benign (keyword (str "row-" (name (:id p))))
+                                      part-lbl
+                                      {:cmd :bom/select-node :id (:id p)}
+                                      {:prominence :quiet
+                                       :style      (if selected?
+                                                     :selectable-active
+                                                     :selectable)})
+            flag-tone  (cond (:single-source? row) :danger
+                             crit?                 :warn
+                             :else                 :default)
+            flag-str   (str (when crit? "CP ")
+                            (when (:single-source? row) "1-SRC"))
+            delta-cell (if delta
+                         [:text {:tone (if (neg? delta) :ok :danger)}
+                          (signed-money delta)]
+                         [:text "-"])
+            cells      (cond-> [part-act
+                                [:text (str (name (or (:vendor row) (:station row))))]
+                                [:text (str (long (:qty row)))]
+                                [:text (if (:unit-price row) (money (:unit-price row)) "-")]]
+                         (not narrow-table?)
+                         (into [[:text (money (/ (:material-cost row) batch))]
+                                [:text (money (/ (:tariff-cost row) batch))]
+                                [:text (money (/ (:labor-cost row) batch))]])
+                         true
+                         (into [[:text (money (/ (:total-cost row) batch))]
+                                [:text (str (long (:lead-days row)) "d")]
+                                [:text {:tone flag-tone} flag-str]
+                                delta-cell]))]
+        (into [:tr] cells)))))
+
+(defn view-table
+  "Pure rollup & delta table view returning a scrollable Hiccup `:pane`
+   containing a `:table` with `:tr` rows and selectable part actions."
+  ([s model r d rows-by-id table-w table-h]
+   (view-table s model r d rows-by-id table-w table-h nil nil))
+  ([s model r d rows-by-id table-w table-h x y]
+   (let [batch         (double (:batch r))
+         d-by-id       (when d (into {} (map (fn [row] [(:id row) row]) (:rows d))))
+         critical      (set (:critical-path r))
+         narrow-table? (< (double table-w) 820.0)
+         col-count     (if narrow-table? 8 11)
+         data-rows     (vec (keep (fn [pair]
+                                    (table-data-row s rows-by-id batch d-by-id
+                                                    critical narrow-table? pair))
+                                  (tree-rows model)))
+         pane-attrs    (cond-> {:id      "table"
+                                :w       (double table-w)
+                                :h       (double table-h)
+                                :scroll? true
+                                :border? true}
+                         (and x y) (assoc :x (double x) :y (double y)))]
+     [:pane pane-attrs
+      [:text "Rollup & delta vs baseline"]
+      (into [:table {:id "rollup" :cols col-count}
+             (table-header-row narrow-table?)]
+            data-rows)])))
+
+;; ---------- pure DAG & plot container panes + overall studio layout ----------
+
+(defn view-dag-pane
+  "Pure container for the ImNodes `:bom/dag` custom widget."
+  [s model r rows-by-id {:keys [dag-x dag-y dag-w dag-h]}]
+  [:pane {:id "dag" :x dag-x :y dag-y :w dag-w :h dag-h :border? true}
+   [:text "Assembly DAG (drag nodes; layout fits measured card size)"]
+   [:bom/dag {:state      s
+              :model      model
+              :rollup     r
+              :rows-by-id rows-by-id
+              :w          dag-w
+              :h          dag-h}]])
+
+(defn view-plot-pane
+  "Pure container for the plot mode actions and ImPlot `:bom/cost-plot` widget."
+  [s model baseline {:keys [plot-x plot-y plot-w plot-h]}]
+  [:pane {:id "plot" :x plot-x :y plot-y :w plot-w :h plot-h :border? true}
+   [:row
+    (facade/benign :plot-curve "Unit Curve"
+                   {:cmd :ui/set :key :plot-mode :value :curve}
+                   {:width 110.0})
+    (facade/benign :plot-split "Cost Split"
+                   {:cmd :ui/set :key :plot-mode :value :split}
+                   {:width 110.0})]
+   [:bom/cost-plot {:state    s
+                    :model    model
+                    :baseline baseline
+                    :w        (max 120.0 (- (double plot-w) 16.0))
+                    :h        (max 60.0 (- (double plot-h) 76.0))}]])
+
+(defn view-studio
+  "Pure top-level BOM Studio view tree."
+  ([s vw vh]
+   (let [model      (:model s)
+         opts       (opts-of s)
+         r          (bom/rollup model (long (:batch s)) opts)
+         rows-by-id (into {} (map (fn [row] [(:id row) row]) (:rows r)))
+         d          (when (:baseline s)
+                      (bom/diff-rollups (:baseline s) model
+                                        (long (:batch s)) opts))]
+     (view-studio s model r d rows-by-id vw vh)))
+  ([s model r d rows-by-id vw vh]
+   (let [{:keys [inner-w body-h rail-w narrow? table-x table-y table-w table-h]
+          :as   layout} (compute-layout vw vh)
+         header (view-header s r d inner-w)
+         rail   (view-rail s model r rail-w body-h)
+         dag    (view-dag-pane s model r rows-by-id layout)
+         plot   (view-plot-pane s model (:baseline s) layout)
+         table  (view-table s model r d rows-by-id table-w table-h table-x table-y)]
+     (if narrow?
+       [:fragment header rail dag table plot]
+       [:fragment header rail dag plot table]))))
