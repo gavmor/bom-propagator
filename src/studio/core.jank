@@ -6,6 +6,7 @@
    handlers (`:bom/dag`, `:bom/cost-plot`) merged over `kit.ui-components/default-handlers`."
   (:require [bom.core :as bom]
             [kit.diag :as diag]
+            [kit.prof :as prof]
             [kit.resource :as kres]
             [kit.ui-components :as uic]
             [kit.ui-facade :as facade]
@@ -91,13 +92,15 @@
        (catch cpp/jank.runtime.object_ref _ nil)))
 
 (defn- load-files! []
-  (let [dir   (workspace)
-        found (vec (filter (fn [f] (try-load (str dir "/" f))) (scan-workspace)))]
-    (swap! state assoc
-           :files found
-           :model (try-load (str dir "/" (:file @state)))
-           :baseline (try-load (str dir "/" (:baseline-file @state)))
-           :dag-fit-key nil)))
+  (prof/with-scope "bom/load-files!"
+    (let [dir   (workspace)
+          found (vec (filter (fn [f] (try-load (str dir "/" f))) (scan-workspace)))]
+      (prof/data! "bom_workspace_files##count" (count found))
+      (swap! state assoc
+             :files found
+             :model (try-load (str dir "/" (:file @state)))
+             :baseline (try-load (str dir "/" (:baseline-file @state)))
+             :dag-fit-key nil))))
 
 (defn- ensure-loaded! []
   (when-not (:model @state) (load-files!)))
@@ -198,137 +201,144 @@
           (recur (dec n)))))))
 
 (defn- render-dag! [attrs _children ctx]
-  (let [{s          :state
-         model      :model
-         r          :rollup
-         rows-by-id :rows-by-id
-         dag-w      :w
-         dag-h      :h} attrs
-        emit-fn    (:emit! ctx)
-        depths     (depth-map model)
-        ;; Measured card: title/content truncated to a measured
-        ;; width, card-w from text-width -- never a fixed 175px
-        ;; guess that B612 text then overflows.
-        title-of   (fn [p row-cost]
-                     (fit-text (str (:name p)
-                                    (when (:single-source? row-cost)
-                                      "  1-SRC"))
-                               138.0))
-        line-of    (fn [_p row-cost]
-                     (fit-text (str (long (:qty row-cost)) " pcs"
-                                    (when (:unit-price row-cost)
-                                      (str " @ " (views/money (:unit-price row-cost)))))
-                               138.0))
-        card-w     (+ 30.0 (apply max 120.0
-                                  (map (fn [p]
-                                         (max (text-width (title-of p (get rows-by-id (:id p))))
-                                              (text-width (line-of p (get rows-by-id (:id p))))))
-                                       (:parts model))))
-        card-h     76.0
-        rows       (long (views/clamp (double (long (/ (- dag-h 40.0) card-h)))
-                                      3.0 7.0))
-        components (filterv (fn [p] (= 0 (get depths (:id p)))) (:parts model))
-        assemblies (filterv (fn [p] (pos? (get depths (:id p)))) (:parts model))
-        ;; Unique column per group: components split into
-        ;; ceil(n/rows) sub-columns, then one column per assembly depth.
-        comp-cols  (long (/ (+ (count components) (dec rows)) rows))
-        asm-depths (vec (sort (distinct (map (fn [p] (get depths (:id p)))
-                                             assemblies))))
-        cols       (+ comp-cols (count asm-depths))
-        step-x     (if (> cols 1)
-                     (max (+ card-w 22.0)
-                          (/ (- dag-w 36.0 card-w) (dec cols)))
-                     0.0)
-        fit-key    [(:file s) (long dag-w) (long dag-h) rows cols]
-        fit?       (not= fit-key (:dag-fit-key s))
-        comp-index (into {} (map-indexed (fn [i p] [(:id p) i]) components))
-        asm-d-idx  (into {} (map-indexed (fn [i d] [d i]) asm-depths))
-        index-of   (into {} (map-indexed (fn [i p] [(:id p) i]) (:parts model)))
-        critical   (set (:critical-path r))
-        pos-of     (fn [p]
-                     (let [depth (get depths (:id p))]
-                       (if (= 0 depth)
-                         (let [i (get comp-index (:id p))]
-                           [(quot i rows) (mod i rows)])
-                         (let [col  (+ comp-cols (get asm-d-idx depth))
-                               same (filterv (fn [q] (= depth (get depths (:id q))))
-                                             assemblies)
-                               i    (get (into {} (map-indexed (fn [j q] [(:id q) j]) same))
-                                         (:id p))
-                               row  (long (/ (- rows (count same)) 2.0))]
-                           [col (+ row i)]))))]
-    (nodes-begin)
-    (when fit? (node-clear-selection!))
-    (doseq [[i p] (map-indexed vector (:parts model))]
-      (let [[col row] (pos-of p)
-            row-cost  (get rows-by-id (:id p))
-            x         (+ 18.0 (* col step-x))
-            y         (+ 10.0 (* row card-h))]
-        (when fit? (node-set-pos i x y))
-        (when (and (= (:id p) (:selected-node-id s))
-                   (not (node-selected? i)))
-          (node-select! i))
-        (when (contains? critical (:id p))
-          (node-title-color! 0.851 0.467 0.024))
-        (node-begin i (title-of p row-cost))
-        (when (contains? critical (:id p)) (node-title-color-pop!))
-        (node-input (+ 100 (* i 2)) (line-of p row-cost))
-        (node-output (+ 101 (* i 2))
-                     (str (long (:lead-days row-cost)) "d"
-                          (when (contains? critical (:id p)) " CP")))
-        (node-end)
-        (when (and (node-selected? i)
-                   (not= (:id p) (:selected-node-id s))
-                   emit-fn)
-          (emit-fn {:cmd :bom/select-node :id (:id p)}))))
-    (let [links (atom 0)]
-      (doseq [p (:parts model)
-              c (:children p)]
-        (node-link (swap! links inc)
-                   (+ 101 (* 2 (get index-of (:id c))))
-                   (+ 100 (* 2 (get index-of (:id p)))))))
-    (nodes-end)
-    (when (and fit? emit-fn)
-      (emit-fn {:cmd :bom/set-dag-fit-key :fit-key fit-key}))))
+  (prof/with-scope "bom/render-dag!"
+    (let [{s          :state
+           model      :model
+           r          :rollup
+           rows-by-id :rows-by-id
+           dag-w      :w
+           dag-h      :h} attrs
+          emit-fn    (:emit! ctx)
+          depths     (prof/with-scope "bom/dag-layout" (depth-map model))
+          ;; Measured card: title/content truncated to a measured
+          ;; width, card-w from text-width -- never a fixed 175px
+          ;; guess that B612 text then overflows.
+          title-of   (fn [p row-cost]
+                       (fit-text (str (:name p)
+                                      (when (:single-source? row-cost)
+                                        "  1-SRC"))
+                                 138.0))
+          line-of    (fn [_p row-cost]
+                       (fit-text (str (long (:qty row-cost)) " pcs"
+                                      (when (:unit-price row-cost)
+                                        (str " @ " (views/money (:unit-price row-cost)))))
+                                 138.0))
+          card-w     (+ 30.0 (apply max 120.0
+                                    (map (fn [p]
+                                           (max (text-width (title-of p (get rows-by-id (:id p))))
+                                                (text-width (line-of p (get rows-by-id (:id p))))))
+                                         (:parts model))))
+          card-h     76.0
+          rows       (long (views/clamp (double (long (/ (- dag-h 40.0) card-h)))
+                                        3.0 7.0))
+          components (filterv (fn [p] (= 0 (get depths (:id p)))) (:parts model))
+          assemblies (filterv (fn [p] (pos? (get depths (:id p)))) (:parts model))
+          ;; Unique column per group: components split into
+          ;; ceil(n/rows) sub-columns, then one column per assembly depth.
+          comp-cols  (long (/ (+ (count components) (dec rows)) rows))
+          asm-depths (vec (sort (distinct (map (fn [p] (get depths (:id p)))
+                                               assemblies))))
+          cols       (+ comp-cols (count asm-depths))
+          step-x     (if (> cols 1)
+                       (max (+ card-w 22.0)
+                            (/ (- dag-w 36.0 card-w) (dec cols)))
+                       0.0)
+          fit-key    [(:file s) (long dag-w) (long dag-h) rows cols]
+          fit?       (not= fit-key (:dag-fit-key s))
+          comp-index (into {} (map-indexed (fn [i p] [(:id p) i]) components))
+          asm-d-idx  (into {} (map-indexed (fn [i d] [d i]) asm-depths))
+          index-of   (into {} (map-indexed (fn [i p] [(:id p) i]) (:parts model)))
+          critical   (set (:critical-path r))
+          pos-of     (fn [p]
+                       (let [depth (get depths (:id p))]
+                         (if (= 0 depth)
+                           (let [i (get comp-index (:id p))]
+                             [(quot i rows) (mod i rows)])
+                           (let [col  (+ comp-cols (get asm-d-idx depth))
+                                 same (filterv (fn [q] (= depth (get depths (:id q))))
+                                               assemblies)
+                                 i    (get (into {} (map-indexed (fn [j q] [(:id q) j]) same))
+                                           (:id p))
+                                 row  (long (/ (- rows (count same)) 2.0))]
+                             [col (+ row i)]))))]
+      (prof/data! "bom_parts##count" (count (:parts model)))
+      (prof/with-scope "bom/dag-imnodes"
+        (nodes-begin)
+        (when fit? (node-clear-selection!))
+        (doseq [[i p] (map-indexed vector (:parts model))]
+          (let [[col row] (pos-of p)
+                row-cost  (get rows-by-id (:id p))
+                x         (+ 18.0 (* col step-x))
+                y         (+ 10.0 (* row card-h))]
+            (when fit? (node-set-pos i x y))
+            (when (and (= (:id p) (:selected-node-id s))
+                       (not (node-selected? i)))
+              (node-select! i))
+            (when (contains? critical (:id p))
+              (node-title-color! 0.851 0.467 0.024))
+            (node-begin i (title-of p row-cost))
+            (when (contains? critical (:id p)) (node-title-color-pop!))
+            (node-input (+ 100 (* i 2)) (line-of p row-cost))
+            (node-output (+ 101 (* i 2))
+                         (str (long (:lead-days row-cost)) "d"
+                              (when (contains? critical (:id p)) " CP")))
+            (node-end)
+            (when (and (node-selected? i)
+                       (not= (:id p) (:selected-node-id s))
+                       emit-fn)
+              (emit-fn {:cmd :bom/select-node :id (:id p)}))))
+        (let [links (atom 0)]
+          (doseq [p (:parts model)
+                  c (:children p)]
+            (node-link (swap! links inc)
+                       (+ 101 (* 2 (get index-of (:id c))))
+                       (+ 100 (* 2 (get index-of (:id p)))))))
+        (nodes-end))
+      (when (and fit? emit-fn)
+        (emit-fn {:cmd :bom/set-dag-fit-key :fit-key fit-key})))))
 
 (defn- render-cost-plot! [attrs _children _ctx]
-  (let [{s        :state
-         model    :model
-         baseline :baseline
-         w        :w
-         h        :h} attrs
-        opts    (views/opts-of s)
-        batches [1 2 5 10 25 50 100 250 500 1000 2500 5000]
-        rows    (mapv (fn [b] (bom/rollup model b opts)) batches)]
-    (series-clear! "unit") (series-clear! "baseline")
-    (series-clear! "mat") (series-clear! "tar") (series-clear! "lab")
-    (doseq [[b row] (map vector batches rows)]
-      (series-push! "unit" (double b) (:unit-cost row))
-      (series-push! "mat" (double b) (/ (:material-cost row) b))
-      (series-push! "tar" (double b) (/ (:tariff-cost row) b))
-      (series-push! "lab" (double b) (/ (:labor-cost row) b)))
-    (when baseline
-      ;; dashed baseline: segment pairs with gaps in log space
-      (let [dense [1 2 3 5 8 12 18 27 40 60 90 135 200 300 450 675
-                   1000 1500 2250 3375 5000]
-            brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
-                        dense)]
-        (doseq [[[b1 y1] [b2 y2]] (partition 2 1 brows)]
-          (let [xm (exp (+ (log (double b1))
-                           (* 0.45 (- (log (double b2)) (log (double b1))))))
-                ym (+ y1 (* 0.45 (- y2 y1)))]
-            (series-push! "baseline" (double b1) y1)
-            (series-push! "baseline" xm ym)))))
-    (when (begin-plot "unit cost vs batch" (double w) (double h) true)
-      (if (= :split (:plot-mode s))
-        (do (plot-line "mat" "material" 0.12 0.14 0.18 2.0)
-            (plot-line "tar" "tariff" 0.863 0.149 0.149 2.0)
-            (plot-line "lab" "labor" 0.851 0.467 0.024 2.0))
-        (do (when baseline
-              (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
-            (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
-      (plot-vline (:batch s) "batch" 0.024 0.588 0.412)
-      (end-plot))))
+  (prof/with-scope "bom/render-cost-plot!"
+    (let [{s        :state
+           model    :model
+           baseline :baseline
+           w        :w
+           h        :h} attrs
+          opts    (views/opts-of s)
+          batches [1 2 5 10 25 50 100 250 500 1000 2500 5000]
+          rows    (prof/with-scope "bom/cost-plot-rollups"
+                    (mapv (fn [b] (bom/rollup model b opts)) batches))]
+      (series-clear! "unit") (series-clear! "baseline")
+      (series-clear! "mat") (series-clear! "tar") (series-clear! "lab")
+      (doseq [[b row] (map vector batches rows)]
+        (series-push! "unit" (double b) (:unit-cost row))
+        (series-push! "mat" (double b) (/ (:material-cost row) b))
+        (series-push! "tar" (double b) (/ (:tariff-cost row) b))
+        (series-push! "lab" (double b) (/ (:labor-cost row) b)))
+      (when baseline
+        ;; dashed baseline: segment pairs with gaps in log space
+        (prof/with-scope "bom/cost-plot-baseline-rollups"
+          (let [dense [1 2 3 5 8 12 18 27 40 60 90 135 200 300 450 675
+                       1000 1500 2250 3375 5000]
+                brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
+                            dense)]
+            (doseq [[[b1 y1] [b2 y2]] (partition 2 1 brows)]
+              (let [xm (exp (+ (log (double b1))
+                               (* 0.45 (- (log (double b2)) (log (double b1))))))
+                    ym (+ y1 (* 0.45 (- y2 y1)))]
+                (series-push! "baseline" (double b1) y1)
+                (series-push! "baseline" xm ym))))))
+      (prof/with-scope "bom/cost-plot-implot"
+        (when (begin-plot "unit cost vs batch" (double w) (double h) true)
+          (if (= :split (:plot-mode s))
+            (do (plot-line "mat" "material" 0.12 0.14 0.18 2.0)
+                (plot-line "tar" "tariff" 0.863 0.149 0.149 2.0)
+                (plot-line "lab" "labor" 0.851 0.467 0.024 2.0))
+            (do (when baseline
+                  (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
+                (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
+          (plot-vline (:batch s) "batch" 0.024 0.588 0.412)
+          (end-plot))))))
 
 (def ^:private app-handlers
   {:bom/dag       render-dag!
@@ -359,11 +369,11 @@
         vw (viewport-w)
         vh (viewport-h)]
     (when (begin-root "BOM Studio")
-      (uic/render!
-       (if-not (:model s)
-         [:text (str "no BOM found in workspace " (workspace))]
-         (views/view-studio s vw vh))
-       studio-ctx))
+      (let [tree (prof/with-scope "bom/build-view"
+                   (if-not (:model s)
+                     [:text (str "no BOM found in workspace " (workspace))]
+                     (views/view-studio s vw vh)))]
+        (uic/render! tree studio-ctx)))
     (end-root)))
 
 (defn -main [& _args]
