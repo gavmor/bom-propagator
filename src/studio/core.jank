@@ -1,14 +1,11 @@
 (ns studio.core
-  "BOM Studio thin imperative shell (Kit 0.4.11):
-   Pure layout + `kit.ui-facade` descriptors live in `studio.views`.
-   This shell owns only workspace I/O, the centralized `emit!` dispatcher,
-   theme tones / selectable action-styles, and the two custom ImNodes/ImPlot
-   handlers (`:bom/dag`, `:bom/cost-plot`) merged over `kit.ui-components/default-handlers`."
+  "BOM Studio thin immediate-mode shell (Kit 0.5.6 `kit.imgui`).
+   Pure layout and view-model projections live in `studio.views`; this
+   module renders panes directly with `kit.imgui`, ImNodes, and ImPlot."
   (:require [bom.core :as bom]
             [kit.diag :as diag]
+            [kit.imgui :as ui]
             [kit.resource :as kres]
-            [kit.ui-components :as uic]
-            [kit.ui-facade :as facade]
             [studio.views :as views])
   (:include "plot_bridge.hpp")
   (:include "fs_bridge.hpp")
@@ -21,9 +18,6 @@
                           ui.set_dark_style set-dark-style!
                           ui.viewport_width viewport-w
                           ui.viewport_height viewport-h
-                          ui.begin_root begin-root
-                          ui.end_root end-root
-                          ui.selectable selectable
                           ui.nodes_begin nodes-begin
                           ui.nodes_end nodes-end
                           ui.node_begin_static node-begin
@@ -53,12 +47,14 @@
 (defonce state
   (atom (:studio-initial-state studio-config)))
 
-;; semantic theme tones (loaded from DEFLATE-compressed /zip/bom/config.edn)
-(def ^:private studio-theme
-  {:tones {:ok     (:teal palette)
-           :warn   (:amber palette)
-           :danger (:crimson palette)
-           :accent (:teal palette)}})
+(defn- tone-color [tone]
+  (case tone
+    :ok     (:teal palette)
+    :warn   (:amber palette)
+    :danger (:crimson palette)
+    :accent (:teal palette)
+    :muted  [0.55 0.55 0.55]
+    nil))
 
 ;; ---------- workspace I/O ----------
 
@@ -102,80 +98,153 @@
 (defn- ensure-loaded! []
   (when-not (:model @state) (load-files!)))
 
-;; ---------- centralized emit! dispatcher ----------
+;; ---------- state transitions ----------
 
-(def ^:private cmd-handlers
-  {:ui/set
-   (fn [{:keys [key value]}]
-     (swap! state assoc key value))
+(defn- set-file! [file]
+  (when (and (seq file) (not= file (:file @state)))
+    (swap! state assoc :file file)
+    (load-files!)))
 
-   :bom/set-file
-   (fn [{:keys [file]}]
-     (when (and (seq file) (not= file (:file @state)))
-       (swap! state assoc :file file)
-       (load-files!)))
+(defn- set-baseline-file! [file]
+  (when (and (seq file) (not= file (:baseline-file @state)))
+    (swap! state assoc :baseline-file file)
+    (load-files!)))
 
-   :bom/set-baseline-file
-   (fn [{:keys [file]}]
-     (when (and (seq file) (not= file (:baseline-file @state)))
-       (swap! state assoc :baseline-file file)
-       (load-files!)))
+(defn- reset-scenario! []
+  (swap! state assoc
+         :batch 250.0
+         :yield-mult 1.0
+         :tariff-add 0.0
+         :vendor-choices {}
+         :selected-node-id nil))
 
-   :bom/reset-scenario
-   (fn [_]
-     (swap! state assoc
-            :batch 250.0
-            :yield-mult 1.0
-            :tariff-add 0.0
-            :vendor-choices {}
-            :selected-node-id nil))
+(defn- toggle-theme! []
+  (if (:dark? @state)
+    (set-light-style!)
+    (set-dark-style!))
+  (swap! state update :dark? not))
 
-   :bom/toggle-theme
-   (fn [_]
-     (if (:dark? @state)
-       (set-light-style!)
-       (set-dark-style!))
-     (swap! state update :dark? not))
+(defn- set-vendor-alt! [part-id vendor on?]
+  (swap! state update :vendor-choices
+         (fn [c] (if on?
+                   (assoc c part-id vendor)
+                   (dissoc c part-id)))))
 
-   :bom/set-vendor-alt
-   (fn [{:keys [part-id vendor on?]}]
-     (swap! state update :vendor-choices
-            (fn [c] (if on?
-                      (assoc c part-id vendor)
-                      (dissoc c part-id)))))
+;; ---------- immediate-mode panes (`kit.imgui`) ----------
 
-   :bom/select-node
-   (fn [{:keys [id]}]
-     (swap! state assoc :selected-node-id id))
+(defn- render-header! [s r d inner-w]
+  (let [{:keys [bom-file baseline-file bom-opts base-opts combo-w
+                theme-label unit-str lead-str baseline-str baseline-tone risk-str]}
+        (views/project-header s r d inner-w)]
+    (ui/with-child! "header" {:w inner-w :h 52.0 :border? true}
+      (fn []
+        (when-let [f (ui/combo! "" bom-file bom-opts {:id :bom-file :width combo-w})]
+          (set-file! f))
+        (ui/same-line!)
+        (when-let [f (ui/combo! "" baseline-file base-opts {:id :baseline-file :width combo-w})]
+          (set-baseline-file! f))
+        (ui/same-line!)
+        (when (ui/destructive-button! :reset-scenario "Reset" state)
+          (reset-scenario!))
+        (ui/same-line!)
+        (when (ui/button! theme-label {:id :theme})
+          (toggle-theme!))
+        (ui/same-line!)
+        (ui/text! unit-str)
+        (ui/same-line!)
+        (ui/text! lead-str (tone-color :warn))
+        (when baseline-str
+          (ui/same-line!)
+          (ui/text! baseline-str (tone-color baseline-tone)))
+        (ui/same-line!)
+        (ui/text! risk-str (tone-color :danger))))))
 
-   :bom/clear-selection
-   (fn [_]
-     (swap! state assoc :selected-node-id nil))
+(defn- render-rail! [s model r rail-w body-h]
+  (let [batch-val (views/clamp (double (:batch s)) 1.0 5000.0)
+        yield-val (views/clamp (double (:yield-mult s)) 0.90 1.05)
+        tar-val   (views/clamp (double (:tariff-add s)) 0.0 0.50)
+        slider-w  (max 80.0 (- (double rail-w) 92.0))
+        tar-w     (max 80.0 (- (double rail-w) 110.0))
+        alts      (views/project-vendor-alternates s model r)]
+    (ui/with-child! "rail" {:x 8.0 :y 68.0 :w rail-w :h body-h :border? true}
+      (fn []
+        (ui/text! "Scenario")
+        (when-let [v (ui/slider! "batch" batch-val 1.0 5000.0 {:id :batch :width slider-w})]
+          (swap! state assoc :batch v))
+        (ui/row!
+         (mapv (fn [preset]
+                 (fn []
+                   (when (ui/button! (str preset) {:id (keyword (str "batch-" preset)) :width 40.0})
+                     (swap! state assoc :batch (double preset)))))
+               views/batch-presets))
+        (ui/dummy! 0.0 2.0)
+        (when-let [v (ui/slider! "yield x" yield-val 0.90 1.05 {:id :yield-mult :width slider-w})]
+          (swap! state assoc :yield-mult v))
+        (when-let [v (ui/slider! "tariff add" tar-val 0.0 0.50 {:id :tariff-add :width tar-w})]
+          (swap! state assoc :tariff-add v))
+        (ui/text! (str "batch " (long (:batch s)) "  yield "
+                       (views/pct (:yield-mult s)) "  tariff +" (views/pct (:tariff-add s))))
+        (ui/separator!)
+        (ui/text! "Vendor alternates")
+        (ui/with-child! "vendors"
+          {:w (max 100.0 (- (double rail-w) 16.0))
+           :h (max 80.0 (- (double body-h) 430.0))
+           :scroll? true
+           :border? true}
+          (fn []
+            (doseq [{:keys [id part-id vendor label on? selected? impact-tone impact-str]} alts]
+              (when selected?
+                (ui/text! ">> selected" (tone-color :ok)))
+              (ui/text! impact-str (tone-color impact-tone))
+              (when-some [v (ui/toggle! label on? {:id id})]
+                (set-vendor-alt! part-id vendor v)))))
+        (ui/separator!)
+        (when-some [v (ui/toggle! "Critical path only" (boolean (:critical-only? s))
+                                  {:id :critical-only})]
+          (swap! state assoc :critical-only? v))
+        (when-some [v (ui/toggle! "Changed rows only" (boolean (:changed-only? s))
+                                  {:id :changed-only})]
+          (swap! state assoc :changed-only? v))
+        (when (ui/button! "Clear selection"
+                          {:id :clear-selection
+                           :disabled (when (nil? (:selected-node-id s))
+                                       "No node selected")})
+          (swap! state assoc :selected-node-id nil))
+        (when (ui/button! "Rescan workspace" {:id :rescan})
+          (load-files!))))))
 
-   :bom/rescan
-   (fn [_]
-     (load-files!))
+(defn- render-table! [s model r d rows-by-id table-w table-h x y]
+  (let [{:keys [narrow? col-count columns rows]}
+        (views/project-table s model r d rows-by-id table-w)]
+    (ui/with-child! "table" {:x x :y y :w table-w :h table-h :scroll? true :border? true}
+      (fn []
+        (ui/text! "Rollup & delta vs baseline")
+        (ui/with-table! "rollup" col-count {}
+          (fn []
+            (ui/table-next-row!)
+            (doseq [col columns]
+              (ui/table-next-column!)
+              (ui/muted! col))
+            (doseq [{:keys [id row-id part-label selected? vendor-str qty-str tier-str
+                            mat-str tar-str lab-str total-str lead-str
+                            flag-str flag-tone delta-str delta-tone]} rows]
+              (ui/table-next-row!)
+              (ui/table-next-column!)
+              (when (ui/selectable! part-label selected? {:id row-id})
+                (swap! state assoc :selected-node-id id))
+              (ui/table-next-column!) (ui/text! vendor-str)
+              (ui/table-next-column!) (ui/text! qty-str)
+              (ui/table-next-column!) (ui/text! tier-str)
+              (when-not narrow?
+                (ui/table-next-column!) (ui/text! mat-str)
+                (ui/table-next-column!) (ui/text! tar-str)
+                (ui/table-next-column!) (ui/text! lab-str))
+              (ui/table-next-column!) (ui/text! total-str)
+              (ui/table-next-column!) (ui/text! lead-str)
+              (ui/table-next-column!) (ui/text! flag-str (tone-color flag-tone))
+              (ui/table-next-column!) (ui/text! delta-str (tone-color delta-tone)))))))))
 
-   :bom/set-dag-fit-key
-   (fn [{:keys [fit-key]}]
-     (swap! state assoc :dag-fit-key fit-key))})
-
-(defn- emit! [cmd]
-  (when-let [handler (get cmd-handlers (:cmd cmd))]
-    (handler cmd)))
-
-;; ---------- selectable action styles ----------
-
-(defn- render-selectable-action! [selected? d ctx]
-  (when (selectable (facade/imgui-label d) selected?)
-    (when-let [emit-fn (:emit! ctx)]
-      (emit-fn (:cmd d)))))
-
-(def ^:private studio-action-styles
-  {:selectable        (fn [d ctx] (render-selectable-action! false d ctx))
-   :selectable-active (fn [d ctx] (render-selectable-action! true d ctx))})
-
-;; ---------- isolated ImNodes DAG & ImPlot handlers ----------
+;; ---------- ImNodes DAG & ImPlot panes ----------
 
 (defn- depth-map [model]
   (let [by-id (bom/parts-by-id model)]
@@ -197,149 +266,127 @@
           t
           (recur (dec n)))))))
 
-(defn- render-dag! [attrs _children ctx]
-  (let [{s          :state
-         model      :model
-         r          :rollup
-         rows-by-id :rows-by-id
-         dag-w      :w
-         dag-h      :h} attrs
-        emit-fn    (:emit! ctx)
-        depths     (depth-map model)
-        ;; Measured card: title/content truncated to a measured
-        ;; width, card-w from text-width -- never a fixed 175px
-        ;; guess that B612 text then overflows.
-        title-of   (fn [p row-cost]
-                     (fit-text (str (:name p)
-                                    (when (:single-source? row-cost)
-                                      "  1-SRC"))
-                               138.0))
-        line-of    (fn [_p row-cost]
-                     (fit-text (str (long (:qty row-cost)) " pcs"
-                                    (when (:unit-price row-cost)
-                                      (str " @ " (views/money (:unit-price row-cost)))))
-                               138.0))
-        card-w     (+ 30.0 (apply max 120.0
-                                  (map (fn [p]
-                                         (max (text-width (title-of p (get rows-by-id (:id p))))
-                                              (text-width (line-of p (get rows-by-id (:id p))))))
-                                       (:parts model))))
-        card-h     76.0
-        rows       (long (views/clamp (double (long (/ (- dag-h 40.0) card-h)))
-                                      3.0 7.0))
-        components (filterv (fn [p] (= 0 (get depths (:id p)))) (:parts model))
-        assemblies (filterv (fn [p] (pos? (get depths (:id p)))) (:parts model))
-        ;; Unique column per group: components split into
-        ;; ceil(n/rows) sub-columns, then one column per assembly depth.
-        comp-cols  (long (/ (+ (count components) (dec rows)) rows))
-        asm-depths (vec (sort (distinct (map (fn [p] (get depths (:id p)))
-                                             assemblies))))
-        cols       (+ comp-cols (count asm-depths))
-        step-x     (if (> cols 1)
-                     (max (+ card-w 22.0)
-                          (/ (- dag-w 36.0 card-w) (dec cols)))
-                     0.0)
-        fit-key    [(:file s) (long dag-w) (long dag-h) rows cols]
-        fit?       (not= fit-key (:dag-fit-key s))
-        comp-index (into {} (map-indexed (fn [i p] [(:id p) i]) components))
-        asm-d-idx  (into {} (map-indexed (fn [i d] [d i]) asm-depths))
-        index-of   (into {} (map-indexed (fn [i p] [(:id p) i]) (:parts model)))
-        critical   (set (:critical-path r))
-        pos-of     (fn [p]
-                     (let [depth (get depths (:id p))]
-                       (if (= 0 depth)
-                         (let [i (get comp-index (:id p))]
-                           [(quot i rows) (mod i rows)])
-                         (let [col  (+ comp-cols (get asm-d-idx depth))
-                               same (filterv (fn [q] (= depth (get depths (:id q))))
-                                             assemblies)
-                               i    (get (into {} (map-indexed (fn [j q] [(:id q) j]) same))
-                                         (:id p))
-                               row  (long (/ (- rows (count same)) 2.0))]
-                           [col (+ row i)]))))]
-    (nodes-begin)
-    (when fit? (node-clear-selection!))
-    (doseq [[i p] (map-indexed vector (:parts model))]
-      (let [[col row] (pos-of p)
-            row-cost  (get rows-by-id (:id p))
-            x         (+ 18.0 (* col step-x))
-            y         (+ 10.0 (* row card-h))]
-        (when fit? (node-set-pos i x y))
-        (when (and (= (:id p) (:selected-node-id s))
-                   (not (node-selected? i)))
-          (node-select! i))
-        (when (contains? critical (:id p))
-          (node-title-color! 0.851 0.467 0.024))
-        (node-begin i (title-of p row-cost))
-        (when (contains? critical (:id p)) (node-title-color-pop!))
-        (node-input (+ 100 (* i 2)) (line-of p row-cost))
-        (node-output (+ 101 (* i 2))
-                     (str (long (:lead-days row-cost)) "d"
-                          (when (contains? critical (:id p)) " CP")))
-        (node-end)
-        (when (and (node-selected? i)
-                   (not= (:id p) (:selected-node-id s))
-                   emit-fn)
-          (emit-fn {:cmd :bom/select-node :id (:id p)}))))
-    (let [links (atom 0)]
-      (doseq [p (:parts model)
-              c (:children p)]
-        (node-link (swap! links inc)
-                   (+ 101 (* 2 (get index-of (:id c))))
-                   (+ 100 (* 2 (get index-of (:id p)))))))
-    (nodes-end)
-    (when (and fit? emit-fn)
-      (emit-fn {:cmd :bom/set-dag-fit-key :fit-key fit-key}))))
+(defn- render-dag! [s model r rows-by-id {:keys [dag-x dag-y dag-w dag-h]}]
+  (ui/with-child! "dag" {:x dag-x :y dag-y :w dag-w :h dag-h :border? true}
+    (fn []
+      (ui/text! "Assembly DAG (drag nodes; layout fits measured card size)")
+      (let [depths     (depth-map model)
+            title-of   (fn [p row-cost]
+                         (fit-text (str (:name p)
+                                        (when (:single-source? row-cost) "  1-SRC"))
+                                   138.0))
+            line-of    (fn [_p row-cost]
+                         (fit-text (str (long (:qty row-cost)) " pcs"
+                                        (when (:unit-price row-cost)
+                                          (str " @ " (views/money (:unit-price row-cost)))))
+                                   138.0))
+            card-w     (+ 30.0 (apply max 120.0
+                                      (map (fn [p]
+                                             (max (text-width (title-of p (get rows-by-id (:id p))))
+                                                  (text-width (line-of p (get rows-by-id (:id p))))))
+                                           (:parts model))))
+            card-h     76.0
+            rows       (long (views/clamp (double (long (/ (- dag-h 40.0) card-h))) 3.0 7.0))
+            components (filterv (fn [p] (= 0 (get depths (:id p)))) (:parts model))
+            assemblies (filterv (fn [p] (pos? (get depths (:id p)))) (:parts model))
+            comp-cols  (long (/ (+ (count components) (dec rows)) rows))
+            asm-depths (vec (sort (distinct (map (fn [p] (get depths (:id p))) assemblies))))
+            cols       (+ comp-cols (count asm-depths))
+            step-x     (if (> cols 1)
+                         (max (+ card-w 22.0)
+                              (/ (- dag-w 36.0 card-w) (dec cols)))
+                         0.0)
+            fit-key    [(:file s) (long dag-w) (long dag-h) rows cols]
+            fit?       (not= fit-key (:dag-fit-key s))
+            comp-index (into {} (map-indexed (fn [i p] [(:id p) i]) components))
+            asm-d-idx  (into {} (map-indexed (fn [i d] [d i]) asm-depths))
+            index-of   (into {} (map-indexed (fn [i p] [(:id p) i]) (:parts model)))
+            critical   (set (:critical-path r))
+            pos-of     (fn [p]
+                         (let [depth (get depths (:id p))]
+                           (if (= 0 depth)
+                             (let [i (get comp-index (:id p))]
+                               [(quot i rows) (mod i rows)])
+                             (let [col  (+ comp-cols (get asm-d-idx depth))
+                                   same (filterv (fn [q] (= depth (get depths (:id q)))) assemblies)
+                                   i    (get (into {} (map-indexed (fn [j q] [(:id q) j]) same))
+                                             (:id p))
+                                   row  (long (/ (- rows (count same)) 2.0))]
+                               [col (+ row i)]))))]
+        (nodes-begin)
+        (when fit? (node-clear-selection!))
+        (doseq [[i p] (map-indexed vector (:parts model))]
+          (let [[col row] (pos-of p)
+                row-cost  (get rows-by-id (:id p))
+                x         (+ 18.0 (* col step-x))
+                y         (+ 10.0 (* row card-h))]
+            (when fit? (node-set-pos i x y))
+            (when (and (= (:id p) (:selected-node-id s))
+                       (not (node-selected? i)))
+              (node-select! i))
+            (when (contains? critical (:id p))
+              (node-title-color! 0.851 0.467 0.024))
+            (node-begin i (title-of p row-cost))
+            (when (contains? critical (:id p)) (node-title-color-pop!))
+            (node-input (+ 100 (* i 2)) (line-of p row-cost))
+            (node-output (+ 101 (* i 2))
+                         (str (long (:lead-days row-cost)) "d"
+                              (when (contains? critical (:id p)) " CP")))
+            (node-end)
+            (when (and (node-selected? i)
+                       (not= (:id p) (:selected-node-id s)))
+              (swap! state assoc :selected-node-id (:id p)))))
+        (let [links (atom 0)]
+          (doseq [p (:parts model)
+                  c (:children p)]
+            (node-link (swap! links inc)
+                       (+ 101 (* 2 (get index-of (:id c))))
+                       (+ 100 (* 2 (get index-of (:id p)))))))
+        (nodes-end)
+        (when fit?
+          (swap! state assoc :dag-fit-key fit-key))))))
 
-(defn- render-cost-plot! [attrs _children _ctx]
-  (let [{s        :state
-         model    :model
-         baseline :baseline
-         w        :w
-         h        :h} attrs
-        opts    (views/opts-of s)
-        batches [1 2 5 10 25 50 100 250 500 1000 2500 5000]
-        rows    (mapv (fn [b] (bom/rollup model b opts)) batches)]
-    (series-clear! "unit") (series-clear! "baseline")
-    (series-clear! "mat") (series-clear! "tar") (series-clear! "lab")
-    (doseq [[b row] (map vector batches rows)]
-      (series-push! "unit" (double b) (:unit-cost row))
-      (series-push! "mat" (double b) (/ (:material-cost row) b))
-      (series-push! "tar" (double b) (/ (:tariff-cost row) b))
-      (series-push! "lab" (double b) (/ (:labor-cost row) b)))
-    (when baseline
-      ;; dashed baseline: segment pairs with gaps in log space
-      (let [dense [1 2 3 5 8 12 18 27 40 60 90 135 200 300 450 675
-                   1000 1500 2250 3375 5000]
-            brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
-                        dense)]
-        (doseq [[[b1 y1] [b2 y2]] (partition 2 1 brows)]
-          (let [xm (exp (+ (log (double b1))
-                           (* 0.45 (- (log (double b2)) (log (double b1))))))
-                ym (+ y1 (* 0.45 (- y2 y1)))]
-            (series-push! "baseline" (double b1) y1)
-            (series-push! "baseline" xm ym)))))
-    (when (begin-plot "unit cost vs batch" (double w) (double h) true)
-      (if (= :split (:plot-mode s))
-        (do (plot-line "mat" "material" 0.12 0.14 0.18 2.0)
-            (plot-line "tar" "tariff" 0.863 0.149 0.149 2.0)
-            (plot-line "lab" "labor" 0.851 0.467 0.024 2.0))
-        (do (when baseline
-              (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
-            (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
-      (plot-vline (:batch s) "batch" 0.024 0.588 0.412)
-      (end-plot))))
-
-(def ^:private app-handlers
-  {:bom/dag       render-dag!
-   :bom/cost-plot render-cost-plot!})
-
-(def ^:private studio-ctx
-  {:emit!         emit!
-   :confirm-atom  state
-   :theme         studio-theme
-   :action-styles studio-action-styles
-   :handlers      (merge uic/default-handlers app-handlers)})
+(defn- render-plot-pane! [s model baseline {:keys [plot-x plot-y plot-w plot-h]}]
+  (ui/with-child! "plot" {:x plot-x :y plot-y :w plot-w :h plot-h :border? true}
+    (fn []
+      (when (ui/button! "Unit Curve" {:id :plot-curve :width 110.0})
+        (swap! state assoc :plot-mode :curve))
+      (ui/same-line!)
+      (when (ui/button! "Cost Split" {:id :plot-split :width 110.0})
+        (swap! state assoc :plot-mode :split))
+      (let [opts    (views/opts-of s)
+            batches [1 2 5 10 25 50 100 250 500 1000 2500 5000]
+            rows    (mapv (fn [b] (bom/rollup model b opts)) batches)
+            pw      (max 120.0 (- (double plot-w) 16.0))
+            ph      (max 60.0 (- (double plot-h) 76.0))]
+        (series-clear! "unit") (series-clear! "baseline")
+        (series-clear! "mat") (series-clear! "tar") (series-clear! "lab")
+        (doseq [[b row] (map vector batches rows)]
+          (series-push! "unit" (double b) (:unit-cost row))
+          (series-push! "mat" (double b) (/ (:material-cost row) b))
+          (series-push! "tar" (double b) (/ (:tariff-cost row) b))
+          (series-push! "lab" (double b) (/ (:labor-cost row) b)))
+        (when baseline
+          (let [dense [1 2 3 5 8 12 18 27 40 60 90 135 200 300 450 675
+                       1000 1500 2250 3375 5000]
+                brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
+                            dense)]
+            (doseq [[[b1 y1] [b2 y2]] (partition 2 1 brows)]
+              (let [xm (exp (+ (log (double b1))
+                               (* 0.45 (- (log (double b2)) (log (double b1))))))
+                    ym (+ y1 (* 0.45 (- y2 y1)))]
+                (series-push! "baseline" (double b1) y1)
+                (series-push! "baseline" xm ym)))))
+        (when (begin-plot "unit cost vs batch" pw ph true)
+          (if (= :split (:plot-mode s))
+            (do (plot-line "mat" "material" 0.12 0.14 0.18 2.0)
+                (plot-line "tar" "tariff" 0.863 0.149 0.149 2.0)
+                (plot-line "lab" "labor" 0.851 0.467 0.024 2.0))
+            (do (when baseline
+                  (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
+                (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
+          (plot-vline (:batch s) "batch" 0.024 0.588 0.412)
+          (end-plot))))))
 
 ;; ---------- frame loop ----------
 
@@ -358,13 +405,28 @@
   (let [s  @state
         vw (viewport-w)
         vh (viewport-h)]
-    (when (begin-root "BOM Studio")
-      (uic/render!
-       (if-not (:model s)
-         [:text (str "no BOM found in workspace " (workspace))]
-         (views/view-studio s vw vh))
-       studio-ctx))
-    (end-root)))
+    (ui/with-root! "BOM Studio"
+      (fn []
+        (if-not (:model s)
+          (ui/text! (str "no BOM found in workspace " (workspace)))
+          (let [model      (:model s)
+                opts       (views/opts-of s)
+                r          (bom/rollup model (long (:batch s)) opts)
+                rows-by-id (into {} (map (fn [row] [(:id row) row]) (:rows r)))
+                d          (when (:baseline s)
+                             (bom/diff-rollups (:baseline s) model (long (:batch s)) opts))
+                {:keys [inner-w body-h rail-w narrow? table-x table-y table-w table-h]
+                 :as   layout} (views/compute-layout vw vh)]
+            (render-header! s r d inner-w)
+            (render-rail! s model r rail-w body-h)
+            (render-dag! s model r rows-by-id layout)
+            (if narrow?
+              (do
+                (render-table! s model r d rows-by-id table-w table-h table-x table-y)
+                (render-plot-pane! s model (:baseline s) layout))
+              (do
+                (render-plot-pane! s model (:baseline s) layout)
+                (render-table! s model r d rows-by-id table-w table-h table-x table-y)))))))))
 
 (defn -main [& _args]
   (println "studio.core loaded; GUI entry is kit gui_main"))
