@@ -1,0 +1,66 @@
+(ns studio.gui-acceptance-test
+  "Headless Dear ImGui Test Engine acceptance suite for BOM Studio
+   (kit.imgui-te over :ui/imgui-test-engine --null-backend)."
+  (:include "cstdlib")
+  (:require [clojure.string :as str]
+            [kit.imgui-te :as te]))
+
+(defn- getenv-str [k]
+  (let [p (cpp/std.getenv (str k))]
+    (when-not (nil? p)
+      (let [s (str p)]
+        (when-not (str/blank? s) s)))))
+
+(defn- ok! [res label]
+  (if (= :ok (first res))
+    (second res)
+    (throw (ex-info (str "FAIL [" label "]: " (pr-str res)) {:res res}))))
+
+(defn- texts []
+  (mapv :label (ok! (te/visible-texts) "visible-texts")))
+
+(defn- assert-text! [needle]
+  (let [ts (texts)]
+    (when-not (some #(str/includes? % needle) ts)
+      (throw (ex-info (str "Expected visible text containing " (pr-str needle))
+                      {:needle needle :texts ts})))))
+
+(defn -main [& _args]
+  (let [bin (or (getenv-str "BOM_STUDIO_BIN") "./target/bom-studio-te.com")
+        bk  (keyword (or (getenv-str "BOM_AT_BACKEND") "null"))]
+    (println "BOM Studio acceptance (" (name bk) ") against" bin)
+    (ok! (te/connect-process! {:binary bin :backend bk}) "connect")
+    (try
+      (ok! (te/set-ref! "BOM Studio") "set-ref BOM Studio")
+
+      ;; 1. Initial KPI header, scenario rail, and rollup table render
+      (assert-text! "Unit Cost $")
+      (assert-text! "| Lead ")
+      (assert-text! "| Baseline ")
+      (assert-text! "batch 250")
+      (assert-text! "Rollup & delta vs baseline")
+
+      ;; 2. Click batch preset 1000 inside rail child window
+      (ok! (te/click! "**/1000##batch-1000") "click batch 1000")
+      (assert-text! "batch 1000")
+
+      ;; 3. Toggle Critical path only checkbox idempotently
+      (ok! (te/check! "**/Critical path only##critical-only") "check critical-only")
+      (ok! (te/uncheck! "**/Critical path only##critical-only") "uncheck critical-only")
+
+      ;; 4. Switch plot mode buttons
+      (ok! (te/click! "**/Cost Split##plot-split") "click Cost Split")
+      (ok! (te/click! "**/Unit Curve##plot-curve") "click Unit Curve")
+
+      ;; 5. 2-step arm-relabel destructive Reset button restores batch 250
+      (ok! (te/click! "**/Reset##reset-scenario") "arm Reset")
+      (ok! (te/click! "**/Confirm: Reset##reset-scenario") "confirm Reset")
+      (assert-text! "batch 250")
+
+      ;; 6. Toggle Dark -> Light theme button
+      (ok! (te/click! "**/Dark##theme") "click Dark")
+      (ok! (te/click! "**/Light##theme") "click Light")
+
+      (println "BOM Studio GUI acceptance PASS")
+      (finally
+        (te/disconnect-process!)))))
