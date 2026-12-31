@@ -1,5 +1,5 @@
 (ns studio.core
-  "BOM Studio thin immediate-mode shell (Kit 0.5.6 `kit.imgui`).
+  "BOM Studio thin immediate-mode shell (Kit 0.5.12 `kit.imgui`).
    Pure layout and view-model projections live in `studio.views`; this
    module renders panes directly with `kit.imgui`, ImNodes, and ImPlot."
   (:require [bom.core :as bom]
