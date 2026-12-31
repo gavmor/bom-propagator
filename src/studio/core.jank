@@ -5,6 +5,7 @@
   (:require [bom.core :as bom]
             [kit.diag :as diag]
             [kit.imgui :as ui]
+            [kit.prof :as prof]
             [kit.resource :as kres]
             [studio.views :as views])
   (:include "plot_bridge.hpp")
@@ -87,13 +88,15 @@
        (catch cpp/jank.runtime.object_ref _ nil)))
 
 (defn- load-files! []
-  (let [dir   (workspace)
-        found (vec (filter (fn [f] (try-load (str dir "/" f))) (scan-workspace)))]
-    (swap! state assoc
-           :files found
-           :model (try-load (str dir "/" (:file @state)))
-           :baseline (try-load (str dir "/" (:baseline-file @state)))
-           :dag-fit-key nil)))
+  (prof/with-scope "bom/load-files!"
+    (let [dir   (workspace)
+          found (vec (filter (fn [f] (try-load (str dir "/" f))) (scan-workspace)))]
+      (prof/data! "bom_workspace_files##count" (count found))
+      (swap! state assoc
+             :files found
+             :model (try-load (str dir "/" (:file @state)))
+             :baseline (try-load (str dir "/" (:baseline-file @state)))
+             :dag-fit-key nil))))
 
 (defn- ensure-loaded! []
   (when-not (:model @state) (load-files!)))
@@ -267,7 +270,8 @@
           (recur (dec n)))))))
 
 (defn- render-dag! [s model r rows-by-id {:keys [dag-x dag-y dag-w dag-h]}]
-  (ui/with-child! "dag" {:x dag-x :y dag-y :w dag-w :h dag-h :border? true}
+  (prof/with-scope "bom/render-dag!"
+   (ui/with-child! "dag" {:x dag-x :y dag-y :w dag-w :h dag-h :border? true}
     (fn []
       (ui/text! "Assembly DAG (drag nodes; layout fits measured card size)")
       (let [depths     (depth-map model)
@@ -344,10 +348,11 @@
                        (+ 100 (* 2 (get index-of (:id p)))))))
         (nodes-end)
         (when fit?
-          (swap! state assoc :dag-fit-key fit-key))))))
+          (swap! state assoc :dag-fit-key fit-key)))))))
 
 (defn- render-plot-pane! [s model baseline {:keys [plot-x plot-y plot-w plot-h]}]
-  (ui/with-child! "plot" {:x plot-x :y plot-y :w plot-w :h plot-h :border? true}
+  (prof/with-scope "bom/render-plot-pane!"
+   (ui/with-child! "plot" {:x plot-x :y plot-y :w plot-w :h plot-h :border? true}
     (fn []
       (when (ui/button! "Unit Curve" {:id :plot-curve :width 110.0})
         (swap! state assoc :plot-mode :curve))
@@ -386,7 +391,7 @@
                   (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
                 (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
           (plot-vline (:batch s) "batch" 0.024 0.588 0.412)
-          (end-plot))))))
+          (end-plot)))))))
 
 ;; ---------- frame loop ----------
 
