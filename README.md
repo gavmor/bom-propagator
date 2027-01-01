@@ -1,7 +1,7 @@
 # bom-propagator
 
 Parametric BOM & manufacturing cost/lead-time propagator, built on the
-[cljn-cosmo](https://github.com/gavmor/cljn-cosmo) kit (v0.3.3). Second
+[cljn-cosmo](https://github.com/gavmor/cljn-cosmo) kit (v0.6.0). Second
 demonstrative app for the kit: this repo is only `app.edn` + sources +
 examples; the kit owns the toolchain and build.
 
@@ -32,4 +32,5 @@ is the previous revision for diffing.
 ## Build
 
 CI calls the kit reusable workflow; locally, from a cljn-cosmo checkout:
-`bin/build-app.sh <path-to-this-repo> --fetch --sysroot`.
+`bin/cosmo build <path-to-this-repo>` (the jank CLI bootstraps host jank;
+no Java or Leiningen prerequisite).
