@@ -1,5 +1,5 @@
 {:app/name "bom-propagator"
- :kit/version "0.6.0"
+ :kit/version "0.6.1"
  :binaries
  [{:name "bom" :kind :console :entry cli.core
    :capabilities #{:diag/palanteer}}
