@@ -1,5 +1,5 @@
 (ns studio.core
-  "BOM Studio thin immediate-mode shell (Kit 0.6.0 `kit.imgui`).
+  "BOM Studio thin immediate-mode shell (`kit.imgui`).
    Pure layout and view-model projections live in `studio.views`; this
    module renders panes directly with `kit.imgui`, ImNodes, and ImPlot."
   (:require [bom.core :as bom]
@@ -47,6 +47,21 @@
 
 (defonce state
   (atom (:studio-initial-state studio-config)))
+
+;; 1-slot frame caches keyed on immutable inputs so steady-state frames avoid
+;; recomputing 33+ BOM rollups and formatted view tables at 60 Hz (#2).
+(defonce ^:private plot-series-cache (atom nil))
+(defonce ^:private frame-rollup-cache (atom nil))
+(defonce ^:private alternates-cache (atom nil))
+(defonce ^:private table-cache (atom nil))
+
+(defn- memo1! [cache-atom key compute-fn]
+  (let [entry @cache-atom]
+    (if (and entry (= key (:key entry)))
+      (:val entry)
+      (let [v (compute-fn)]
+        (reset! cache-atom {:key key :val v})
+        v))))
 
 (defn- tone-color [tone]
   (case tone
@@ -168,7 +183,10 @@
         tar-val   (views/clamp (double (:tariff-add s)) 0.0 0.50)
         slider-w  (max 80.0 (- (double rail-w) 92.0))
         tar-w     (max 80.0 (- (double rail-w) 110.0))
-        alts      (views/project-vendor-alternates s model r)]
+        opts      (views/opts-of s)
+        alts      (memo1! alternates-cache
+                          [model (long (:batch s)) opts (:selected-node-id s)]
+                          #(views/project-vendor-alternates s model r))]
     (ui/with-child! "rail" {:x 8.0 :y 68.0 :w rail-w :h body-h :border? true}
       (fn []
         (ui/text! "Scenario")
@@ -218,7 +236,10 @@
 
 (defn- render-table! [s model r d rows-by-id table-w table-h x y]
   (let [{:keys [narrow? col-count columns rows]}
-        (views/project-table s model r d rows-by-id table-w)]
+        (memo1! table-cache
+                [model r d (:critical-only? s) (:changed-only? s)
+                 (:selected-node-id s) (< (double table-w) 820.0)]
+                #(views/project-table s model r d rows-by-id table-w))]
     (ui/with-child! "table" {:x x :y y :w table-w :h table-h :scroll? true :border? true}
       (fn []
         (ui/text! "Rollup & delta vs baseline")
@@ -350,28 +371,21 @@
         (when fit?
           (swap! state assoc :dag-fit-key fit-key)))))))
 
-(defn- render-plot-pane! [s model baseline {:keys [plot-x plot-y plot-w plot-h]}]
-  (prof/with-scope "bom/render-plot-pane!"
-   (ui/with-child! "plot" {:x plot-x :y plot-y :w plot-w :h plot-h :border? true}
-    (fn []
-      (when (ui/button! "Unit Curve" {:id :plot-curve :width 110.0})
-        (swap! state assoc :plot-mode :curve))
-      (ui/same-line!)
-      (when (ui/button! "Cost Split" {:id :plot-split :width 110.0})
-        (swap! state assoc :plot-mode :split))
-      (let [opts    (views/opts-of s)
-            batches [1 2 5 10 25 50 100 250 500 1000 2500 5000]
-            rows    (mapv (fn [b] (bom/rollup model b opts)) batches)
-            pw      (max 120.0 (- (double plot-w) 16.0))
-            ph      (max 60.0 (- (double plot-h) 76.0))]
-        (series-clear! "unit") (series-clear! "baseline")
-        (series-clear! "mat") (series-clear! "tar") (series-clear! "lab")
-        (doseq [[b row] (map vector batches rows)]
-          (series-push! "unit" (double b) (:unit-cost row))
-          (series-push! "mat" (double b) (/ (:material-cost row) b))
-          (series-push! "tar" (double b) (/ (:tariff-cost row) b))
-          (series-push! "lab" (double b) (/ (:labor-cost row) b)))
-        (when baseline
+(defn- sync-plot-series! [model baseline opts]
+  (let [k [model baseline opts]]
+    (when (not= k @plot-series-cache)
+      (prof/with-scope "bom/cost-plot-rollups"
+        (let [batches [1 2 5 10 25 50 100 250 500 1000 2500 5000]
+              rows    (mapv (fn [b] (bom/rollup model b opts)) batches)]
+          (series-clear! "unit") (series-clear! "baseline")
+          (series-clear! "mat") (series-clear! "tar") (series-clear! "lab")
+          (doseq [[b row] (map vector batches rows)]
+            (series-push! "unit" (double b) (:unit-cost row))
+            (series-push! "mat" (double b) (/ (:material-cost row) b))
+            (series-push! "tar" (double b) (/ (:tariff-cost row) b))
+            (series-push! "lab" (double b) (/ (:labor-cost row) b)))))
+      (when baseline
+        (prof/with-scope "bom/cost-plot-baseline-rollups"
           (let [dense [1 2 3 5 8 12 18 27 40 60 90 135 200 300 450 675
                        1000 1500 2250 3375 5000]
                 brows (mapv (fn [b] [b (:unit-cost (bom/rollup baseline b opts))])
@@ -381,17 +395,33 @@
                                (* 0.45 (- (log (double b2)) (log (double b1))))))
                     ym (+ y1 (* 0.45 (- y2 y1)))]
                 (series-push! "baseline" (double b1) y1)
-                (series-push! "baseline" xm ym)))))
-        (when (begin-plot "unit cost vs batch" pw ph true)
-          (if (= :split (:plot-mode s))
-            (do (plot-line "mat" "material" 0.12 0.14 0.18 2.0)
-                (plot-line "tar" "tariff" 0.863 0.149 0.149 2.0)
-                (plot-line "lab" "labor" 0.851 0.467 0.024 2.0))
-            (do (when baseline
-                  (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
-                (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
-          (plot-vline (:batch s) "batch" 0.024 0.588 0.412)
-          (end-plot)))))))
+                (series-push! "baseline" xm ym))))))
+      (reset! plot-series-cache k))))
+
+(defn- render-plot-pane! [s model baseline {:keys [plot-x plot-y plot-w plot-h]}]
+  (prof/with-scope "bom/render-plot-pane!"
+   (ui/with-child! "plot" {:x plot-x :y plot-y :w plot-w :h plot-h :border? true}
+    (fn []
+      (when (ui/button! "Unit Curve" {:id :plot-curve :width 110.0})
+        (swap! state assoc :plot-mode :curve))
+      (ui/same-line!)
+      (when (ui/button! "Cost Split" {:id :plot-split :width 110.0})
+        (swap! state assoc :plot-mode :split))
+      (let [opts (views/opts-of s)
+            pw   (max 120.0 (- (double plot-w) 16.0))
+            ph   (max 60.0 (- (double plot-h) 76.0))]
+        (sync-plot-series! model baseline opts)
+        (prof/with-scope "bom/cost-plot-implot"
+          (when (begin-plot "unit cost vs batch" pw ph true)
+            (if (= :split (:plot-mode s))
+              (do (plot-line "mat" "material" 0.12 0.14 0.18 2.0)
+                  (plot-line "tar" "tariff" 0.863 0.149 0.149 2.0)
+                  (plot-line "lab" "labor" 0.851 0.467 0.024 2.0))
+              (do (when baseline
+                    (plot-segments "baseline" "baseline" 0.55 0.58 0.62 1.5))
+                  (plot-line "unit" "unit cost" 0.10 0.30 0.65 2.5)))
+            (plot-vline (:batch s) "batch" 0.024 0.588 0.412)
+            (end-plot))))))))
 
 ;; ---------- frame loop ----------
 
@@ -415,11 +445,18 @@
         (if-not (:model s)
           (ui/text! (str "no BOM found in workspace " (workspace)))
           (let [model      (:model s)
+                baseline   (:baseline s)
+                batch      (long (:batch s))
                 opts       (views/opts-of s)
-                r          (bom/rollup model (long (:batch s)) opts)
-                rows-by-id (into {} (map (fn [row] [(:id row) row]) (:rows r)))
-                d          (when (:baseline s)
-                             (bom/diff-rollups (:baseline s) model (long (:batch s)) opts))
+                {:keys [r rows-by-id d]}
+                (memo1! frame-rollup-cache
+                        [model baseline batch opts]
+                        (fn []
+                          (let [r (bom/rollup model batch opts)]
+                            {:r          r
+                             :rows-by-id (into {} (map (fn [row] [(:id row) row]) (:rows r)))
+                             :d          (when baseline
+                                           (bom/diff-rollups baseline model batch opts))})))
                 {:keys [inner-w body-h rail-w narrow? table-x table-y table-w table-h]
                  :as   layout} (views/compute-layout vw vh)]
             (render-header! s r d inner-w)
@@ -428,9 +465,9 @@
             (if narrow?
               (do
                 (render-table! s model r d rows-by-id table-w table-h table-x table-y)
-                (render-plot-pane! s model (:baseline s) layout))
+                (render-plot-pane! s model baseline layout))
               (do
-                (render-plot-pane! s model (:baseline s) layout)
+                (render-plot-pane! s model baseline layout)
                 (render-table! s model r d rows-by-id table-w table-h table-x table-y)))))))))
 
 (defn -main [& _args]
